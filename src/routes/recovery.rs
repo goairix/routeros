@@ -1,0 +1,256 @@
+//! 持久化路由事务。磁盘与内核不能一起提交，逐键记录写入意图和成功回执。
+use super::{Backend, Installed, Route, linux};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::io::{Error, Result};
+
+/// 只有相同网络上下文中的持久化记录能证明管理权。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Records {
+    pub format: u8,
+    pub context: String,
+    pub owned: Vec<Installed>,
+    pub journal: Option<Journal>,
+}
+/// changes 只记录不同的键，desired 同时包含原本无需修改的条目。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Journal {
+    pub version: u64,
+    pub phase: Phase,
+    pub desired: Vec<Installed>,
+    pub changes: Vec<Change>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Applying,
+    Pending,
+    RollingBack,
+    Conflict,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Change {
+    pub before: Option<Installed>,
+    pub after: Option<Installed>,
+    pub step: Step,
+    pub conflict: Option<Value>,
+}
+/// Adding/Removing 表示尚无持久回执；Removed 是更新同键条目的中间空档。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Step {
+    Planned,
+    Removing,
+    Removed,
+    Adding,
+    Applied,
+    UndoRemoving,
+    UndoAdding,
+    Restored,
+}
+
+impl Change {
+    pub fn route(&self) -> &Route {
+        &self
+            .before
+            .as_ref()
+            .or(self.after.as_ref())
+            .expect("validated change")
+            .route
+    }
+}
+/// 同键可以有外部路径；必须匹配全部可识别属性与原接口身份。
+pub fn check(b: &impl Backend, r: &Route, expect: Option<&Installed>) -> Result<()> {
+    let rows = b.entries(r)?;
+    let ok = match expect {
+        None => rows.is_empty(),
+        Some(i) => {
+            rows.len() == 1 && linux::matches(&rows[0], &i.route) && b.identify(&i.route)? == *i
+        }
+    };
+    if !ok {
+        return Err(Error::other(format!(
+            "route conflict: main {} metric {} observed {}",
+            r.destination,
+            r.metric,
+            Value::Array(rows)
+        )));
+    }
+    Ok(())
+}
+
+/// 在任何内核写入前检查整份配置及全部已受管路径。
+pub fn prepare(
+    b: &impl Backend,
+    version: u64,
+    owned: &[Installed],
+    routes: &[Route],
+) -> Result<Journal> {
+    for old in owned {
+        check(b, &old.route, Some(old))?;
+    }
+    let mut desired = Vec::new();
+    for r in routes {
+        if !owned.iter().any(|i| i.route.key() == r.key()) {
+            check(b, r, None)?
+        }
+        desired.push(b.identify(r)?)
+    }
+    let mut changes = Vec::new();
+    for old in owned {
+        let new = desired.iter().find(|i| i.route.key() == old.route.key());
+        if new != Some(old) {
+            changes.push(Change {
+                before: Some(old.clone()),
+                after: new.cloned(),
+                step: Step::Planned,
+                conflict: None,
+            })
+        }
+    }
+    for new in &desired {
+        if !owned.iter().any(|o| o.route.key() == new.route.key()) {
+            changes.push(Change {
+                before: None,
+                after: Some(new.clone()),
+                step: Step::Planned,
+                conflict: None,
+            })
+        }
+    }
+    Ok(Journal {
+        version,
+        phase: Phase::Applying,
+        desired,
+        changes,
+    })
+}
+
+/// 分开返回内核失败和持久化失败。后者要求停止写入，由重启核对磁盘现场。
+pub fn apply(
+    b: &impl Backend,
+    j: &mut Journal,
+    mut save: impl FnMut(&Journal) -> Result<()>,
+    mut expired: impl FnMut() -> bool,
+) -> Result<Result<()>> {
+    for idx in 0..j.changes.len() {
+        let c = j.changes[idx].clone();
+        if expired() {
+            return Ok(Err(Error::other("confirmation deadline reached")));
+        }
+        if let Err(e) = check(b, c.route(), c.before.as_ref()) {
+            return Ok(Err(e));
+        }
+        if let Some(old) = &c.before {
+            j.changes[idx].step = Step::Removing;
+            save(j)?;
+            if let Err(e) = b
+                .change(old, false)
+                .and_then(|()| check(b, c.route(), None))
+            {
+                return Ok(Err(e));
+            }
+            j.changes[idx].step = Step::Removed;
+            save(j)?;
+        }
+        if let Some(new) = &c.after {
+            if expired() {
+                return Ok(Err(Error::other("confirmation deadline reached")));
+            }
+            j.changes[idx].step = Step::Adding;
+            save(j)?;
+            if let Err(e) = b
+                .change(new, true)
+                .and_then(|()| check(b, c.route(), Some(new)))
+            {
+                return Ok(Err(e));
+            }
+        }
+        j.changes[idx].step = Step::Applied;
+        save(j)?;
+    }
+    if expired() {
+        return Ok(Err(Error::other("confirmation deadline reached")));
+    }
+    Ok(Ok(()))
+}
+
+/// 对每个键单独补偿。保存意图与回执之间的模糊窗口从严保留现场。
+pub fn rollback(
+    b: &impl Backend,
+    j: &mut Journal,
+    mut save: impl FnMut(&Journal) -> Result<()>,
+) -> Result<bool> {
+    j.phase = Phase::RollingBack;
+    save(j)?;
+    for idx in (0..j.changes.len()).rev() {
+        let c = j.changes[idx].clone();
+        if c.step == Step::Restored {
+            continue;
+        }
+        let mut result = Ok(());
+        if c.step != Step::Planned && check(b, c.route(), c.before.as_ref()).is_err() {
+            let mut vacant = matches!(c.step, Step::Removed | Step::UndoAdding)
+                || (c.step == Step::Applied && c.after.is_none());
+            if let Some(after) = &c.after
+                && matches!(c.step, Step::Applied | Step::UndoRemoving)
+            {
+                if check(b, c.route(), Some(after)).is_ok() {
+                    j.changes[idx].step = Step::UndoRemoving;
+                    save(j)?;
+                    result = b
+                        .change(after, false)
+                        .and_then(|()| check(b, c.route(), None));
+                    vacant = result.is_ok();
+                    if vacant {
+                        j.changes[idx].step = Step::Removed;
+                        save(j)?;
+                    }
+                } else if c.step == Step::UndoRemoving && check(b, c.route(), None).is_ok() {
+                    vacant = true
+                }
+            }
+            if result.is_ok() {
+                if vacant {
+                    result = check(b, c.route(), None);
+                    if let Some(old) = &c.before
+                        && result.is_ok()
+                    {
+                        j.changes[idx].step = Step::UndoAdding;
+                        save(j)?;
+                        result = b
+                            .change(old, true)
+                            .and_then(|()| check(b, c.route(), Some(old)));
+                    }
+                } else {
+                    result = Err(Error::other(
+                        "ownership or kernel acknowledgement uncertain",
+                    ));
+                }
+            }
+        }
+        match result {
+            Ok(()) => {
+                j.changes[idx].step = Step::Restored;
+                j.changes[idx].conflict = None;
+            }
+            Err(e) => {
+                let observed = b
+                    .entries(c.route())
+                    .map(Value::Array)
+                    .unwrap_or_else(|e| json!({"read_error":e.to_string()}));
+                j.changes[idx].conflict = Some(
+                    json!({"table":254,"destination":c.route().destination,"metric":c.route().metric,"restore":c.before,"applied":c.after,"observed":observed,"reason":e.to_string()}),
+                )
+            }
+        }
+        save(j)?;
+    }
+    let clean = j.changes.iter().all(|c| c.step == Step::Restored);
+    if !clean {
+        j.phase = Phase::Conflict;
+        save(j)?
+    }
+    Ok(clean)
+}

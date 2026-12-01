@@ -117,3 +117,4 @@ pub trait Backend {
     fn identify(&self, route: &Route) -> Result<Installed>;
     fn change(&self, entry: &Installed, add: bool) -> Result<()>;
 }
+pub mod recovery;

@@ -27,6 +27,9 @@ pub struct Pending {
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct State {
+    /// 缺失表示历史快照，旧配置内容永远不会自动产生路由管理权。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routes: Option<crate::routes::recovery::Records>,
     pub confirmed: Version,
     /// 已分配的最大编号。回滚也保留它，避免迟到的确认请求命中新版本。
     pub last_id: u64,
@@ -38,6 +41,20 @@ pub struct State {
 impl State {
     /// 加载后核对版本关系，避免采用无法确定回滚目标的快照。
     pub fn validate(&self) -> Result<()> {
+        if let Some(records) = &self.routes {
+            if records.format != 1 || records.context.is_empty() {
+                return Err(Error::other("unsupported route snapshot"));
+            }
+            if let Some(j) = &records.journal {
+                if self.pending.as_ref().map(|p| p.version.id) != Some(j.version)
+                    || j.changes
+                        .iter()
+                        .any(|c| c.before.is_none() && c.after.is_none())
+                {
+                    return Err(Error::other("inconsistent route journal"));
+                }
+            }
+        }
         if self.confirmed.id > self.last_id
             || (self.confirmed.id == 0 && !self.confirmed.config.is_empty())
             || self.pending.as_ref().is_some_and(|p| {
