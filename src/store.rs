@@ -23,6 +23,14 @@ pub fn private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 相对单组件路径的 parent 是空路径，打开目录时须使用当前目录。
+fn snapshot_parent(dir: &Path) -> &Path {
+    match dir.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        parent => parent.unwrap_or(dir),
+    }
+}
+
 /// 持有状态目录的独占锁，负责加载和原子替换快照。
 pub struct Store {
     dir: PathBuf,
@@ -79,10 +87,23 @@ impl SaveError {
 impl Store {
     /// 取得锁后才清理上次中断遗留的临时文件。
     pub fn open(dir: &Path) -> Result<Self> {
+        Self::open_with_parent_sync(dir, |parent| File::open(parent)?.sync_all())
+    }
+
+    fn open_with_parent_sync(
+        dir: &Path,
+        sync_parent: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Self> {
         match DirBuilder::new().mode(0o700).create(dir) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
             result => result?,
         }
+        // 首个锁文件只在父目录同步后创建。上次同步失败留下的空目录也会重试。
+        match Self::open_existing(dir) {
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            result => return result,
+        }
+        sync_parent(snapshot_parent(dir))?;
         Self::lock(dir, true)
     }
 
@@ -248,6 +269,34 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn first_lock_requires_durable_directory_even_on_retry() {
+        // 单组件相对路径的父目录必须解析为当前目录。
+        assert_eq!(snapshot_parent(Path::new("state")), Path::new("."));
+        let tmp = std::env::temp_dir();
+        let dir = tmp.join(format!("routeros-parent-sync-{}", std::process::id()));
+        let fail = |parent: &Path| {
+            assert_eq!(parent, tmp);
+            Err(Error::other("injected parent sync failure"))
+        };
+        let first = Store::open_with_parent_sync(&dir, fail);
+        assert!(
+            first.is_err(),
+            "directory sync failure must prevent lock creation"
+        );
+        assert!(dir.is_dir());
+        assert!(!dir.join("state.lock").exists());
+        assert!(Store::open_existing(&dir).is_err());
+        assert!(Store::open_with_parent_sync(&dir, fail).is_err());
+        assert!(!dir.join("state.lock").exists());
+        drop(Store::open(&dir).unwrap());
+        drop(
+            Store::open_with_parent_sync(&dir, |_| panic!("existing lock needs no parent sync"))
+                .unwrap(),
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn store_recovers_and_distinguishes_save_failures() {
