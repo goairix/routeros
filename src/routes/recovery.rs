@@ -191,7 +191,7 @@ pub fn rollback(
         }
         let mut result = Ok(());
         if c.step != Step::Planned && check(b, c.route(), c.before.as_ref()).is_err() {
-            let mut vacant = matches!(c.step, Step::Removed | Step::UndoAdding)
+            let mut vacant = matches!(c.step, Step::Removed | Step::UndoAdding | Step::Adding)
                 || (c.step == Step::Applied && c.after.is_none());
             if let Some(after) = &c.after
                 && matches!(c.step, Step::Applied | Step::UndoRemoving)

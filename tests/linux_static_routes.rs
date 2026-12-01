@@ -1,0 +1,267 @@
+//! 每个用例通过 unshare 创建独占网络命名空间，失败时不会回退到宿主路由表。
+#![cfg(target_os = "linux")]
+use serde_json::{Value, json};
+use std::{
+    fs,
+    os::unix::fs::DirBuilderExt,
+    path::PathBuf,
+    process::{Child, Command, Output},
+    thread,
+    time::{Duration, Instant},
+};
+
+fn good(o: Output) -> String {
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8(o.stdout).unwrap()
+}
+fn ip(args: &[&str]) -> String {
+    good(Command::new("ip").args(args).output().unwrap())
+}
+/// 子进程必须处于不同的 netns，要求初始双栈主表为空（部分内核会自动创建隧道接口）。
+fn isolated(name: &str) -> bool {
+    let ns = fs::read_link("/proc/self/ns/net").unwrap();
+    if let Some(parent) = std::env::var_os("ROUTEROS_TEST_PARENT_NS") {
+        assert_ne!(ns, PathBuf::from(parent));
+        let links: Vec<Value> = serde_json::from_str(&ip(&["-j", "link", "show"])).unwrap();
+        assert!(links.iter().any(|l| l["ifname"] == "lo"));
+        for fam in ["-4", "-6"] {
+            assert!(ip(&[fam, "route", "show", "table", "main"]).is_empty());
+        }
+        return true;
+    }
+    let s = Command::new("unshare")
+        .arg("--net")
+        .arg(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--ignored", "--nocapture"])
+        .env("ROUTEROS_TEST_PARENT_NS", ns)
+        .status()
+        .unwrap();
+    assert!(
+        s.success(),
+        "isolated test failed (unshare requires a permitted Linux test host)"
+    );
+    false
+}
+struct Lab {
+    dir: PathBuf,
+    server: Option<Child>,
+}
+impl Lab {
+    fn new() -> Self {
+        ip(&["link", "set", "lo", "up"]);
+        ip(&["link", "add", "wan0", "type", "dummy"]);
+        ip(&["link", "set", "wan0", "up"]);
+        ip(&["addr", "add", "192.0.2.5/24", "dev", "wan0"]);
+        ip(&[
+            "-6",
+            "addr",
+            "add",
+            "2001:db8:1::5/64",
+            "dev",
+            "wan0",
+            "nodad",
+        ]);
+        let dir = PathBuf::from(format!("/tmp/ros-net-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let mut lab = Self { dir, server: None };
+        lab.start();
+        lab
+    }
+    fn cmd(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_routeros"));
+        c.arg("--state-dir").arg(&self.dir);
+        c
+    }
+    fn start(&mut self) {
+        self.server = Some(self.cmd().arg("serve").spawn().unwrap());
+        self.wait(|| self.cmd().arg("status").output().unwrap().status.success())
+    }
+    fn stop(&mut self) {
+        if let Some(mut c) = self.server.take() {
+            let _ = c.kill();
+            c.wait().unwrap();
+        }
+    }
+    fn wait(&self, mut predicate: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(12);
+        while !predicate() {
+            assert!(Instant::now() < end, "timed out");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    fn cli(&self, args: &[&str]) -> Value {
+        serde_json::from_str(&good(self.cmd().args(args).output().unwrap())).unwrap()
+    }
+    fn commit_cmd(&self, config: Value, win: &str) -> Command {
+        let path = self.dir.join("cfg.json");
+        fs::write(&path, config.to_string()).unwrap();
+        let mut c = self.cmd();
+        c.args(["commit", "--file"])
+            .arg(path)
+            .args(["--confirm-within", win]);
+        c
+    }
+    fn commit(&self, routes: Vec<Value>, win: &str) -> Output {
+        self.commit_cmd(json!({"routes":routes}), win)
+            .output()
+            .unwrap()
+    }
+}
+impl Drop for Lab {
+    fn drop(&mut self) {
+        self.stop();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+fn route(dst: &str, via: Option<&str>) -> Value {
+    let mut r = json!({"destination":dst,"metric":42,"dev":"wan0"});
+    if let Some(v) = via {
+        r["via"] = json!(v)
+    }
+    r
+}
+fn paths(fam: &str, dst: &str) -> String {
+    ip(&[fam, "route", "show", "table", "main", "exact", dst])
+}
+
+#[test]
+#[ignore = "requires iproute2, CAP_NET_ADMIN and private network namespaces"]
+fn dual_stack_commit_conflict_and_expiry() {
+    if !isolated("dual_stack_commit_conflict_and_expiry") {
+        return;
+    }
+    let mut lab = Lab::new();
+    let a = route("0.0.0.0/0", Some("192.0.2.1"));
+    let b = route("::/0", Some("fe80::1"));
+    let direct = route("198.51.100.0/24", None);
+    ip(&["route", "add", "default", "dev", "wan0", "metric", "42"]);
+    assert!(
+        !lab.commit(vec![direct.clone(), a.clone()], "30s")
+            .status
+            .success()
+    );
+    assert!(paths("-4", "198.51.100.0/24").is_empty());
+    assert!(paths("-4", "default").contains("wan0"));
+    ip(&["route", "del", "default", "dev", "wan0", "metric", "42"]);
+    ip(&["route", "add", "default", "dev", "wan0", "metric", "99"]);
+    good(lab.commit(vec![direct, a, b], "30s"));
+    lab.cli(&["confirm", "1"]);
+    assert!(ip(&["route", "get", "203.0.113.1"]).contains("192.0.2.1"));
+    assert!(ip(&["-6", "route", "get", "2001:db8:2::1"]).contains("fe80::1"));
+    assert!(ip(&["route", "get", "198.51.100.9"]).contains("dev wan0"));
+    lab.stop();
+    lab.start();
+    assert_eq!(
+        lab.cli(&["route", "show"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["managed"] == true)
+            .count(),
+        3
+    );
+    good(
+        lab.commit_cmd(json!({"site":"office"}), "20s")
+            .output()
+            .unwrap(),
+    );
+    lab.cli(&["confirm", "2"]);
+    good(lab.commit(vec![], "2s"));
+    assert!(paths("-6", "::/0").is_empty());
+    assert!(paths("-4", "default").contains("metric 99"));
+    lab.wait(|| {
+        paths("-6", "::/0").contains("fe80::1") && paths("-4", "default").contains("metric 42")
+    });
+    assert!(paths("-4", "default").contains("metric 42"));
+}
+#[test]
+#[ignore = "requires isolated Linux networking"]
+fn partial_failure_and_external_drift() {
+    if !isolated("partial_failure_and_external_drift") {
+        return;
+    }
+    let lab = Lab::new();
+    let dst = "198.51.100.0/24";
+    let dst6 = "2001:db8:9::/64";
+    let a = route(dst, None);
+    assert!(
+        !lab.commit(
+            vec![a.clone(), route(dst6, Some("2001:db8:ffff::1"))],
+            "20s"
+        )
+        .status
+        .success()
+    );
+    assert!(paths("-4", dst).is_empty());
+    assert!(lab.cli(&["status"])["pending_id"].is_null());
+    good(lab.commit(vec![a, route(dst6, None)], "2s"));
+    ip(&[
+        "route",
+        "replace",
+        dst,
+        "via",
+        "192.0.2.9",
+        "dev",
+        "wan0",
+        "metric",
+        "42",
+        "proto",
+        "static",
+    ]);
+    lab.wait(|| lab.cli(&["status"])["route_phase"] == "conflict");
+    assert!(paths("-4", dst).contains("192.0.2.9"));
+    assert!(paths("-6", dst6).is_empty());
+    assert!(!lab.commit(vec![], "20s").status.success());
+    ip(&["route", "del", dst, "metric", "42"]);
+    lab.cli(&["route", "reconcile"]);
+    assert!(lab.cli(&["status"])["pending_id"].is_null());
+}
+
+#[test]
+#[ignore = "requires isolated Linux networking"]
+fn interruption_during_apply_and_rollback() {
+    if !isolated("interruption_during_apply_and_rollback") {
+        return;
+    }
+    let mut lab = Lab::new();
+    let routes = (1..=40)
+        .map(|n| route(&format!("198.18.{n}.0/24"), None))
+        .collect::<Vec<_>>();
+    let snap = || -> Value {
+        serde_json::from_slice(&fs::read(lab.dir.join("state.json")).unwrap()).unwrap()
+    };
+    let mut applying = lab
+        .commit_cmd(json!({"routes":routes}), "60s")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    lab.wait(|| snap()["routes"]["journal"]["changes"][0]["step"] == "applied");
+    lab.stop();
+    let _ = applying.wait().unwrap();
+    lab.start();
+    let st = lab.cli(&["status"]);
+    if st["route_phase"] == "conflict" {
+        // 回执未持久化的新增条目需要管理员核对。测试命名空间由本用例独占。
+        for c in st["route_conflicts"].as_array().unwrap() {
+            let dst = c["destination"].as_str().unwrap();
+            if !paths("-4", dst).is_empty() {
+                ip(&["route", "del", dst, "dev", "wan0", "metric", "42"]);
+            }
+        }
+        lab.cli(&["route", "reconcile"]);
+    }
+    assert!(ip(&["route", "show", "root", "198.18.0.0/16"]).is_empty());
+    good(lab.commit(routes, "4s"));
+    let dir = lab.dir.clone();
+    lab.wait(|| {
+        let s: Value = serde_json::from_slice(&fs::read(dir.join("state.json")).unwrap()).unwrap();
+        s["routes"]["journal"]["phase"] == "rolling_back"
+    });
+    lab.stop();
+    lab.start();
+    lab.stop();
+    lab.start();
+    assert!(lab.cli(&["status"])["pending_id"].is_null());
+    assert!(ip(&["route", "show", "root", "198.18.0.0/16"]).is_empty());
+}
