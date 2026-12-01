@@ -35,7 +35,7 @@ flowchart TB
 
 | 边界和建议位置 | 职责、调用方向和实现状态 |
 | --- | --- |
-| 入口 `src/main.rs`，按交互需求新增 `src/cli/` | 现有入口解析参数并通过 Unix socket 调服务。交互模块负责帮助、补全、私有草稿、差异展示和输出。两种入口共用服务命令，系统写权限属于服务。[CLI 入口](../src/main.rs) |
+| 入口 `src/main.rs`，按交互需求新增 `src/cli/` | 现有入口解析参数并通过 Unix socket 调服务。首版交互风格已确定为 VyOS 配置树，用 `set/delete` 编辑、`compare` 审阅。建议交互模块负责私有草稿、帮助、补全与输出。两种入口共用服务命令，系统写权限属于服务。[CLI 入口](../src/main.rs) |
 | 服务与配置事务 `src/service.rs`、`src/transaction.rs` | 现有 `Manager` 串行处理配置请求。事务维护已确认版本、待确认版本和截止时间。新增读取编辑基线和有条件提交的服务请求。角色判断、冲突判定与超时回滚均由服务执行，CLI 退出后计时继续。[服务](../src/service.rs) · [版本状态](../src/transaction.rs) |
 | 存储 `src/store.rs` | 已实现目录锁、原子替换及目录同步。集群配置保存可移植的意图。ifindex、MAC、命名空间、安装结果和恢复日志由各节点保存。[本机存储](../src/store.rs) |
 | 静态路由 `src/routes/{mod,linux,recovery}.rs` | 已实现双栈单下一跳静态路由。模型按目的前缀和 metric 等字段校验，Linux 适配器读取各表、写入主表，恢复模块逐项核对和回滚。人工、内核、DHCP、RA 和动态协议安装的路由保留原管理权。[模型](../src/routes/mod.rs) · [Linux 适配](../src/routes/linux.rs) · [恢复](../src/routes/recovery.rs) |
