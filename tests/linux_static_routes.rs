@@ -265,3 +265,65 @@ fn interruption_during_apply_and_rollback() {
     assert!(lab.cli(&["status"])["pending_id"].is_null());
     assert!(ip(&["route", "show", "root", "198.18.0.0/16"]).is_empty());
 }
+
+#[test]
+#[ignore = "requires isolated Linux networking"]
+fn multipath_inventory_writer_exclusion_and_update() {
+    if !isolated("multipath_inventory_writer_exclusion_and_update") {
+        return;
+    }
+    let lab = Lab::new();
+    ip(&[
+        "route",
+        "add",
+        "198.51.100.0/24",
+        "table",
+        "222",
+        "proto",
+        "222",
+        "nexthop",
+        "via",
+        "192.0.2.1",
+        "dev",
+        "wan0",
+        "nexthop",
+        "via",
+        "192.0.2.2",
+        "dev",
+        "wan0",
+    ]);
+    let list = lab.cli(&["route", "show"]);
+    let item = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["route"]["dst"] == "198.51.100.0/24")
+        .unwrap();
+    assert_eq!(item["managed"], false);
+    assert_eq!(item["route"]["nexthops"].as_array().unwrap().len(), 2);
+    let dst = "203.0.113.0/24";
+    good(lab.commit(vec![route(dst, Some("192.0.2.1"))], "20s"));
+    lab.cli(&["confirm", "1"]);
+    let mut other = Lab {
+        dir: lab.dir.join("second"),
+        server: None,
+    };
+    other.start();
+    assert!(
+        !other
+            .commit(vec![route("10.10.0.0/16", None)], "20s")
+            .status
+            .success()
+    );
+    let update = good(lab.commit(vec![route(dst, Some("192.0.2.2"))], "20s"));
+    let id = serde_json::from_str::<Value>(&update).unwrap()["pending_id"].to_string();
+    lab.cli(&["confirm", &id]);
+    assert!(paths("-4", dst).contains("192.0.2.2"));
+    assert!(
+        !lab.commit(vec![route(dst, Some("10.0.0.99"))], "20s")
+            .status
+            .success()
+    );
+    assert!(paths("-4", dst).contains("192.0.2.2"));
+    assert!(lab.cli(&["status"])["pending_id"].is_null());
+}
