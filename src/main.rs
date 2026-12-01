@@ -1,0 +1,69 @@
+mod service;
+mod store;
+mod transaction;
+
+use service::{FRAME_LIMIT, Request};
+use std::{
+    env,
+    fs::File,
+    io::{Error, Read, Result},
+    path::Path,
+    process::ExitCode,
+};
+
+const USAGE: &str = "routeros --state-dir DIR {serve | status | confirm ID | commit --file PATH --confirm-within 30s}";
+
+/// serve 在本进程管理配置；其他子命令读入参数并联系同一状态目录的服务。
+fn run() -> Result<()> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let [flag, dir, operation, rest @ ..] = args.as_slice() else {
+        return Err(Error::other(USAGE));
+    };
+    if flag != "--state-dir" {
+        return Err(Error::other(USAGE));
+    }
+    let dir = Path::new(dir);
+    let req = match (operation.to_str(), rest) {
+        (Some("serve"), []) => return service::serve(dir),
+        (Some("status"), []) => Request::Status,
+        (Some("confirm"), [id]) => Request::Confirm {
+            id: id
+                .to_str()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| Error::other("expected numeric change ID"))?,
+        },
+        (Some("commit"), [file, path, window, seconds])
+            if file == "--file" && window == "--confirm-within" =>
+        {
+            let seconds = seconds
+                .to_str()
+                .and_then(|s| s.strip_suffix('s'))
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| Error::other("expected positive integer seconds, e.g. 30s"))?;
+            let mut buf = Vec::new();
+            File::open(path)?
+                .take((FRAME_LIMIT + 1) as u64)
+                .read_to_end(&mut buf)?;
+            if buf.len() > FRAME_LIMIT {
+                return Err(Error::other("config exceeds 1 MiB"));
+            }
+            Request::Commit {
+                config: serde_json::from_slice(&buf)?,
+                seconds,
+            }
+        }
+        _ => return Err(Error::other(USAGE)),
+    };
+    println!("{}", service::call(dir, req)?);
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("routeros: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
