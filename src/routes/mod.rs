@@ -1,0 +1,103 @@
+//! 双栈静态路由的输入语义。写入集合始终属于主表。
+use crate::transaction::Config;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeSet,
+    io::{Error, Result},
+    net::IpAddr,
+};
+
+/// 单路径静态路由；metric 是同一目的前缀内的优先级。
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    pub destination: String,
+    pub dev: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<IpAddr>,
+    pub metric: u32,
+}
+
+impl Route {
+    /// 主表内保守地按规范前缀和 metric 判断冲突，地址族由前缀携带。
+    pub fn key(&self) -> (&str, u32) {
+        (&self.destination, self.metric)
+    }
+    pub fn v6(&self) -> bool {
+        self.destination.contains(':')
+    }
+
+    fn normalize(&mut self) -> Result<()> {
+        let (addr, len) = self
+            .destination
+            .split_once('/')
+            .ok_or_else(|| Error::other("destination requires CIDR length"))?;
+        let addr: IpAddr = addr.parse().map_err(Error::other)?;
+        let len: u32 = len.parse().map_err(Error::other)?;
+        let (bits, n) = match addr {
+            IpAddr::V4(a) => (32, u32::from(a) as u128),
+            IpAddr::V6(a) => (128, u128::from(a)),
+        };
+        if len > bits || n & (u128::MAX.checked_shr(128 - (bits - len)).unwrap_or(0)) != 0 {
+            return Err(Error::other("invalid network address or prefix length"));
+        }
+        if self.dev.is_empty()
+            || self.dev.len() > 15
+            || self.dev.contains(['/', ':', '\0'])
+            || self.dev.chars().any(char::is_whitespace)
+        {
+            return Err(Error::other("invalid interface name"));
+        }
+        if self.via.is_some_and(|v| v.is_ipv4() != addr.is_ipv4()) {
+            return Err(Error::other("gateway and destination families differ"));
+        }
+        // Linux maps user-supplied IPv6 priority zero to the default metric.
+        if addr.is_ipv6() && self.metric == 0 {
+            self.metric = 1024;
+        }
+        self.destination = format!("{addr}/{len}");
+        Ok(())
+    }
+}
+
+/// 缺省继承受管集合；旧配置中的任意 JSON 不用于推断所有权。
+pub fn desired(config: &Config, owned: &[Route]) -> Result<Vec<Route>> {
+    let Some(raw) = config.get("routes") else {
+        return Ok(owned.to_vec());
+    };
+    let mut routes: Vec<Route> = serde_json::from_str(raw.get())?;
+    let mut keys = BTreeSet::new();
+    for r in &mut routes {
+        r.normalize()?;
+        if !keys.insert((r.destination.clone(), r.metric)) {
+            return Err(Error::other("duplicate route key"));
+        }
+    }
+    Ok(routes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn parse(s: &str) -> Result<Vec<Route>> {
+        desired(&serde_json::from_str(s)?, &[])
+    }
+    #[test]
+    fn routes_validate_and_inherit() {
+        let routes=parse(r#"{"routes":[{"destination":"::/0","via":"fe80::1","dev":"wan0","metric":10},{"destination":"0.0.0.0/0","dev":"wan0","metric":1}]}"#).unwrap();
+        assert_eq!(desired(&Config::new(), &routes).unwrap(), routes);
+        assert!(
+            desired(&serde_json::from_str(r#"{"routes":[]}"#).unwrap(), &routes)
+                .unwrap()
+                .is_empty()
+        );
+        for invalid in ["10.0.0.1/24", "::/129", "0.0.0.0/33", "abc"] {
+            assert!(
+                parse(&format!(
+                    r#"{{"routes":[{{"destination":"{invalid}","dev":"lo","metric":1}}]}}"#
+                ))
+                .is_err()
+            )
+        }
+    }
+}
