@@ -4,6 +4,53 @@
 
 代码现状以提交 `c9408f2` 为基线。单机配置和静态路由已有 Rust 实现，双机配置复制已形成实施计划，动态协议和网关组件已有 PVE 实验记录。[交互 CLI 风格评估](cli-style-evaluation.md) · [HA 实施计划](superpowers/plans/2026-12-01-ha-config-replication-implementation.md) · [PVE 实测](validation/2026-12-01-pve-ha.md)
 
+## 代码目录树
+
+未标注状态的路径已在仓库中。`[HA 计划]` 表示已列入双机实施计划，`[建议]` 表示建议的模块位置。目录上的标记适用于其子项。
+
+```text
+routeros/
+├── Cargo.toml                       # Rust 包、工具链要求和依赖
+├── Cargo.lock                       # 构建使用的依赖版本
+├── src/
+│   ├── main.rs                      # 命令行入口，分派客户端命令和 serve
+│   ├── service.rs                   # Unix socket 服务、请求处理和配置写入调度
+│   ├── transaction.rs               # 配置版本、限时确认和超时回滚
+│   ├── store.rs                     # 状态目录锁、快照读写和原子替换
+│   ├── routes/
+│   │   ├── mod.rs                   # 静态路由模型、输入校验和后端接口
+│   │   ├── linux.rs                 # Linux 路由表查询、写入和回读
+│   │   └── recovery.rs              # 操作日志、冲突检测和逐项恢复
+│   ├── ha/                          # [HA 计划] 双机配置复制与接管
+│   │   ├── mod.rs                   # 可复制的配置正文与摘要
+│   │   ├── authority.rs             # 主机任期、版本分配和仲裁决定
+│   │   ├── replica.rs               # 节点暂存与持久化回执
+│   │   ├── wire.rs                  # 节点间消息与配置传输
+│   │   ├── gate.rs                  # 旧主隔离与到期转发控制
+│   │   └── node.rs                  # 提交、确认、接管和恢复的协调
+│   ├── cli/                         # [建议] VyOS 风格交互、私有草稿与差异展示
+│   ├── interfaces/                  # [建议] 逻辑出口、地址与链路状态
+│   ├── protocols/                   # [建议] OSPF、BGP 配置与邻居查询
+│   ├── wan/                         # [建议] 双栈线路探测和按连接选路
+│   ├── firewall/                    # [建议] IPv4、IPv6 访问控制
+│   └── nat/                         # [建议] IPv4 地址转换
+├── tests/
+│   ├── config_cli.rs                # 单机 CLI 与配置事务集成测试
+│   ├── linux_static_routes.rs       # Linux 命名空间内的双栈路由测试
+│   ├── pve/ha/                      # 已有 PVE 实验脚本与转发控制回归
+│   ├── ha_bootstrap.rs              # [HA 计划] 集群引导与中断恢复
+│   ├── ha_cluster.rs                # [HA 计划] 三进程故障验收
+│   ├── ha/support.rs                # [HA 计划] 多进程测试夹具
+│   ├── linux_ha_gate.rs             # [HA 计划] 隔离与到期后的实际转发
+│   └── linux_ha_routes.rs           # [HA 计划] 双机路由归属和恢复
+└── docs/
+    ├── architecture.md              # 项目整体架构
+    ├── cli-style-evaluation.md      # CLI 选型与操作示例
+    ├── superpowers/specs/           # 功能规格
+    ├── superpowers/plans/           # 实施与验收计划
+    └── validation/                  # 实验环境与实测结果
+```
+
 ## 进程与数据流
 
 ```mermaid
