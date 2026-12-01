@@ -109,6 +109,8 @@ pub struct Installed {
     pub route: Route,
     pub ifindex: u32,
     pub address: String,
+    /// 可持久识别的硬件总线路径，虚拟接口可能没有该属性。
+    pub device: Option<String>,
 }
 
 /// 读取内核快照并逐条修改；模拟测试与真实 iproute2 使用相同的恢复流程。

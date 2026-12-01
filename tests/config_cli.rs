@@ -244,3 +244,25 @@ fn large_numbers_survive_socket_snapshot_and_restart() {
         "{text}"
     );
 }
+
+#[test]
+fn legacy_pending_routes_field_stays_opaque_and_unknown_format_is_preserved() {
+    let mut lab = Lab::new();
+    lab.stop();
+    let path = lab.dir.join("state.json");
+    let mut snap = json!({"confirmed":{"id":1,"config":{"routes":"application metadata"}},"last_id":2,
+        "pending":{"version":{"id":2,"config":{"routes":{"unexpected":true}}},"deadline_ms":1}});
+    fs::write(&path, snap.to_string()).unwrap();
+    lab.start();
+    assert_eq!(lab.ok(&["status"])["current_version"], 1);
+    assert_eq!(
+        lab.snapshot()["confirmed"]["config"]["routes"],
+        "application metadata"
+    );
+    assert!(lab.snapshot().get("routes").is_none());
+    lab.stop();
+    snap["routes"] = json!({"format":99,"context":{"boot":"boot","netns":"ns","system":null},"owned":[],"journal":null,"restore_queue":[]});
+    fs::write(&path, snap.to_string()).unwrap();
+    assert!(lab.rejects_start());
+    assert_eq!(lab.snapshot(), snap);
+}

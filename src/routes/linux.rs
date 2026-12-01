@@ -112,6 +112,9 @@ impl Backend for Linux {
                 .as_u64()
                 .and_then(|i| i.try_into().ok())
                 .ok_or_else(|| Error::other("missing interface index"))?,
+            device: fs::canonicalize(Path::new("/sys/class/net").join(&r.dev).join("device"))
+                .ok()
+                .map(|p| p.display().to_string()),
             address: link["address"]
                 .as_str()
                 .ok_or_else(|| Error::other("missing interface address"))?
@@ -188,15 +191,44 @@ pub fn show(owned: &[Installed]) -> Result<Vec<Value>> {
 }
 
 /// 启动与命名空间标识防止把旧快照的恢复动作应用到另一个网络。
-pub fn context() -> Result<String> {
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Context {
+    pub boot: String,
+    pub netns: String,
+    /// 系统默认网络中的稳定主机身份；无可靠标识时只允许同次启动恢复。
+    pub system: Option<String>,
+}
+impl Context {
+    pub fn same_deployment_after_reboot(&self, new: &Self) -> bool {
+        self.boot != new.boot && self.system.is_some() && self.system == new.system
+    }
+}
+pub fn context() -> Result<Context> {
     if !cfg!(target_os = "linux") {
         return Err(Error::other("route operations require Linux"));
     }
-    Ok(format!(
-        "{}:{}",
-        fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim(),
-        fs::read_link("/proc/self/ns/net")?.display()
-    ))
+    let ns = fs::read_link("/proc/self/ns/net")?;
+    let system = if fs::read_link("/proc/1/ns/net").is_ok_and(|n| n == ns)
+        && fs::read_to_string("/proc/1/comm").is_ok_and(|v| v.trim() == "systemd")
+    {
+        fs::read_to_string("/etc/machine-id")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| {
+                s.len() == 32
+                    && s.bytes().all(|c| c.is_ascii_hexdigit())
+                    && s.bytes().any(|c| c != b'0')
+            })
+    } else {
+        None
+    };
+    Ok(Context {
+        netns: ns.display().to_string(),
+        boot: fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+            .trim()
+            .into(),
+        system,
+    })
 }
 
 /// Linux 的抽象 Unix socket 在网络命名空间内唯一，生命周期跟随监听句柄。

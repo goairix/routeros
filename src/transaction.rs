@@ -42,8 +42,15 @@ impl State {
     /// 加载后核对版本关系，避免采用无法确定回滚目标的快照。
     pub fn validate(&self) -> Result<()> {
         if let Some(records) = &self.routes {
-            if records.format != 1 || records.context.is_empty() {
+            if records.format != 1
+                || records.context.netns.is_empty()
+                || records.context.boot.is_empty()
+            {
                 return Err(Error::other("unsupported route snapshot"));
+            }
+            records.validate()?;
+            if self.pending.is_some() != records.journal.is_some() {
+                return Err(Error::other("missing route transaction state"));
             }
             if let Some(j) = &records.journal
                 && (self.pending.as_ref().map(|p| p.version.id) != Some(j.version)

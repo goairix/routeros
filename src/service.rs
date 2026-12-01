@@ -1,5 +1,5 @@
 use crate::routes::{
-    Installed,
+    Backend, Installed,
     linux::{self, Linux},
     recovery::{self, Phase, Records},
 };
@@ -67,7 +67,17 @@ fn read_frame(reader: &mut BufReader<&UnixStream>) -> Result<Vec<u8>> {
             .checked_duration_since(Instant::now())
             .filter(|t| !t.is_zero())
             .ok_or_else(|| Error::new(ErrorKind::TimedOut, "incomplete frame"))?;
-        reader.get_ref().set_read_timeout(Some(timeout))?;
+        if reader.buffer().is_empty()
+            && let Err(e) = reader.get_ref().set_read_timeout(Some(timeout))
+        {
+            // Darwin can reject setsockopt after the peer closed with unread bytes queued.
+            // Drain those bytes without risking an unbounded blocking read.
+            if cfg!(target_os = "macos") && e.kind() == ErrorKind::InvalidInput {
+                reader.get_ref().set_nonblocking(true)?;
+            } else {
+                return Err(e);
+            }
+        }
         let buf = reader.fill_buf()?;
         let n = buf.len();
         if n == 0 {
@@ -104,7 +114,12 @@ pub fn call(dir: &Path, req: Request) -> Result<Value> {
     private_dir(dir)?;
     let mut stream = UnixStream::connect(dir.join("control.sock"))?;
     send_frame(&mut stream, &req)?;
-    let mut reader = BufReader::new(&stream);
+    read_response(&stream)
+}
+
+/// 保留同一次 read 中的后续帧；缺失结束帧必须向 CLI 报错。
+fn read_response(stream: &UnixStream) -> Result<Value> {
+    let mut reader = BufReader::new(stream);
     let mut parts = String::new();
     loop {
         match serde_json::from_slice(&read_frame(&mut reader)?)? {
@@ -258,7 +273,7 @@ impl Manager {
     }
 
     /// 在首次写入前占用命名空间锁，同一状态目录内的只读查询无需权限升级。
-    fn acquire_routes(&mut self) -> Result<String> {
+    fn acquire_routes(&mut self) -> Result<linux::Context> {
         if self.writer.is_none() {
             self.writer = Some(linux::writer_lock()?);
         }
@@ -267,15 +282,47 @@ impl Manager {
 
     fn context_ok(&mut self) -> Result<()> {
         let context = self.acquire_routes()?;
-        if self
+        let Some(r) = self.state.routes.as_ref() else {
+            return Ok(());
+        };
+        if r.context != context {
+            if !r.context.same_deployment_after_reboot(&context) || r.journal.is_some() {
+                return Err(Error::other(
+                    "routing namespace or boot changed; cannot verify deployment",
+                ));
+            }
+            let mut next = self.state.clone();
+            let r = next.routes.as_mut().unwrap();
+            r.restore_queue.append(&mut r.owned);
+            r.context = context;
+            self.persist(next)?;
+        }
+        // 每次重装前持久化队列已存在。若先前回执丢失，同值外部项也不会被接管。
+        while let Some(old) = self
             .state
             .routes
             .as_ref()
-            .is_some_and(|r| r.context != context)
+            .and_then(|r| r.restore_queue.last())
+            .cloned()
         {
-            return Err(Error::other(
-                "routing namespace or host boot changed; verify deployment identity",
-            ));
+            let current = Linux.identify(&old.route)?;
+            if old.device.is_none()
+                || old.device != current.device
+                || old.address != current.address
+            {
+                return Err(Error::other(format!(
+                    "cannot verify restored interface {}",
+                    old.route.dev
+                )));
+            }
+            recovery::check(&Linux, &old.route, None)?;
+            Linux.change(&current, true)?;
+            recovery::check(&Linux, &old.route, Some(&current))?;
+            let mut next = self.state.clone();
+            let r = next.routes.as_mut().unwrap();
+            r.restore_queue.pop();
+            r.owned.push(current);
+            self.persist(next)?;
         }
         Ok(())
     }
@@ -323,6 +370,7 @@ impl Manager {
         let records = next.routes.get_or_insert_with(|| Records {
             context: context.clone(),
             format: 1,
+            restore_queue: vec![],
             owned: vec![],
             journal: None,
         });
@@ -453,6 +501,15 @@ impl Manager {
                     return Ok(Reply::Err(e.to_string()));
                 }
                 self.route_error = None;
+                if self.budget.is_none()
+                    && let Some(p) = &self.state.pending
+                {
+                    self.budget = Some((
+                        Instant::now(),
+                        Duration::from_millis(p.deadline_ms.saturating_sub(wall_ms()?)),
+                    ));
+                }
+                self.expire(wall_ms()?)?;
                 return Ok(Reply::Ok(status(&self.state)));
             }
             _ => (),
@@ -475,10 +532,27 @@ impl Manager {
             && let Some(j) = journal
             && *id == j.version
         {
-            if let Err(e) = verify_routes(&j.desired) {
+            let verify = verify_routes(&j.desired).and_then(|()| {
+                for c in &j.changes {
+                    if c.after.is_none() {
+                        recovery::check(&Linux, c.route(), None)?
+                    }
+                }
+                Ok(())
+            });
+            if let Err(e) = verify {
                 return Ok(Reply::Err(e.to_string()));
             }
             self.expire(wall_ms()?)?;
+            if !self
+                .state
+                .routes
+                .as_ref()
+                .and_then(|r| r.journal.as_ref())
+                .is_some_and(|j| j.phase == Phase::Pending)
+            {
+                return Ok(Reply::Err("confirmation deadline reached".into()));
+            }
         }
         let mut candidate = self.state.clone();
         let update = match req {
@@ -550,6 +624,23 @@ pub fn serve(dir: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn response_requires_end_frame_and_preserves_coalesced_and_large_frames() {
+        let (mut w, r) = UnixStream::pair().unwrap();
+        w.write_all(b"{\"Part\":\"[1,\"}\n{\"Part\":\"2]\"}\n\"End\"\n")
+            .unwrap();
+        assert_eq!(read_response(&r).unwrap(), json!([1, 2]));
+        w.write_all(b"{\"Part\":\"[]\"}\n").unwrap();
+        drop(w);
+        assert!(read_response(&r).is_err());
+        let (mut w, r) = UnixStream::pair().unwrap();
+        let big = json!("网".repeat(FRAME_LIMIT / 2));
+        let reply = Reply::Ok(big.clone());
+        let writer = thread::spawn(move || send_response(&mut w, reply));
+        assert_eq!(read_response(&r).unwrap(), big);
+        writer.join().unwrap().unwrap();
+    }
 
     #[test]
     fn monotonic_timer_survives_clock_rewind_and_uncertain_save_stops_processing() {

@@ -9,9 +9,60 @@ use std::io::{Error, Result};
 #[serde(deny_unknown_fields)]
 pub struct Records {
     pub format: u8,
-    pub context: String,
+    pub context: linux::Context,
+    /// 主机重启后尚未重装的已确认条目；只有目标空闲且网卡身份吻合时继续。
+    pub restore_queue: Vec<Installed>,
     pub owned: Vec<Installed>,
     pub journal: Option<Journal>,
+}
+impl Records {
+    /// 损坏的前后值或重复的键不能作为恢复时写内核的依据。
+    pub fn validate(&self) -> Result<()> {
+        fn valid_set(items: &[Installed]) -> Result<()> {
+            let mut keys = std::collections::BTreeSet::new();
+            for item in items {
+                let mut route = item.route.clone();
+                route.normalize()?;
+                if route != item.route || item.ifindex == 0 || !keys.insert(item.route.key()) {
+                    return Err(Error::other("invalid installed route in snapshot"));
+                }
+            }
+            Ok(())
+        }
+        valid_set(&self.owned)?;
+        valid_set(&self.restore_queue)?;
+        if let Some(j) = &self.journal {
+            valid_set(&j.desired)?;
+            let mut expected = std::collections::BTreeMap::new();
+            for old in &self.owned {
+                let new = j.desired.iter().find(|i| i.route.key() == old.route.key());
+                if new != Some(old) {
+                    expected.insert(old.route.key(), (Some(old), new));
+                }
+            }
+            for new in &j.desired {
+                if !self.owned.iter().any(|i| i.route.key() == new.route.key()) {
+                    expected.insert(new.route.key(), (None, Some(new)));
+                }
+            }
+            for change in &j.changes {
+                let r = change
+                    .before
+                    .as_ref()
+                    .or(change.after.as_ref())
+                    .ok_or_else(|| Error::other("empty recovery step"))?;
+                if expected.remove(&r.route.key())
+                    != Some((change.before.as_ref(), change.after.as_ref()))
+                {
+                    return Err(Error::other("route journal differs from ownership records"));
+                }
+            }
+            if !expected.is_empty() || !self.restore_queue.is_empty() {
+                return Err(Error::other("incomplete route journal"));
+            }
+        }
+        Ok(())
+    }
 }
 /// changes 只记录不同的键，desired 同时包含原本无需修改的条目。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,4 +304,68 @@ pub fn rollback(
         save(j)?
     }
     Ok(clean)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// 测试后端只保存原始观察值，便于模拟与内核写入不同步的磁盘快照。
+    #[derive(Default)]
+    struct Kernel(RefCell<Vec<Value>>);
+    impl Backend for Kernel {
+        fn entries(&self, _: &Route) -> Result<Vec<Value>> {
+            Ok(self.0.borrow().clone())
+        }
+        fn identify(&self, r: &Route) -> Result<Installed> {
+            Ok(Installed {
+                route: r.clone(),
+                ifindex: 3,
+                address: "00:00:00:00:00:01".into(),
+                device: None,
+            })
+        }
+        fn change(&self, i: &Installed, add: bool) -> Result<()> {
+            if add {
+                self.0.replace(vec![json!({"dst":i.route.destination,"dev":i.route.dev,"metric":i.route.metric,"scope":253,"protocol":4})]);
+            } else {
+                self.0.replace(vec![]);
+            }
+            Ok(())
+        }
+    }
+    #[test]
+    fn lost_progress_after_kernel_add_preserves_unproven_route() {
+        let b = Kernel::default();
+        let route = Route {
+            destination: "192.0.2.0/24".into(),
+            dev: "wan0".into(),
+            via: None,
+            metric: 10,
+        };
+        let mut j = prepare(&b, 1, &[], &[route]).unwrap();
+        let mut disk = j.clone();
+        assert!(
+            apply(
+                &b,
+                &mut j,
+                |next| {
+                    if next.changes[0].step == Step::Applied {
+                        return Err(Error::other("interrupted before progress save"));
+                    }
+                    disk = next.clone();
+                    Ok(())
+                },
+                || false
+            )
+            .is_err()
+        );
+        assert_eq!(disk.changes[0].step, Step::Adding);
+        assert!(!rollback(&b, &mut disk, |_| Ok(())).unwrap());
+        assert_eq!(b.0.borrow().len(), 1);
+        b.0.borrow_mut().clear();
+        assert!(rollback(&b, &mut disk, |_| Ok(())).unwrap());
+        assert!(rollback(&b, &mut disk, |_| Ok(())).unwrap());
+    }
 }
