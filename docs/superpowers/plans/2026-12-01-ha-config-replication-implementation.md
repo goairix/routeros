@@ -29,9 +29,9 @@
 
 修改 `Cargo.toml`、`Cargo.lock`、`src/main.rs`、`src/store.rs`，新增 `src/ha/mod.rs`。接口为 `ConfigImage::encode(config: &Config, managed: &[Route]) -> io::Result<Vec<u8>>` 和 `digest(bytes: &[u8]) -> [u8; 32]`。正文含格式版本、保留原始数值的配置、规范化受管路由集合。只对集合排序，保留普通 JSON 数组顺序。拟用同一个 `ring 0.17.14` 依赖计算 SHA-256 和生成随机请求标识。
 
-- [ ] 加入单元测试 `ha::tests::image_identity`，断言 `digest(legacy_image) != digest(managed_image)`，两者使用相同原始 JSON。覆盖空集合、嵌套超 u64 整数及仅本机 ifindex 不同的两个副本。运行 `cargo test --locked ha::tests::image_identity`，先观察缺少接口导致的失败。
-- [ ] 从 `Store::save_with` 提取同目录原子替换，保留替换前失败与目录同步失败两种错误。HA 的初始化采用显式创建，日常打开缺文件则报错。单机 `Store::load` 继续支持新目录。仲裁和节点各持独占目录锁，文件名由程序生成。两份 HA 快照采用独立格式，暂存不写入单机 `State::pending`。
-- [ ] 用 `ha::tests::strict_reopen` 在文件已替换、目录未同步处注入失败。断言普通打开缺库不创建版本 0，损坏原件保留。生成锁文件后运行 `cargo test --locked ha::tests` 和原存储测试，核对实际用例数再提交。
+- [x] 加入单元测试 `ha::tests::image_identity`，断言 `digest(legacy_image) != digest(managed_image)`，两者使用相同原始 JSON。覆盖空集合、嵌套超 u64 整数及仅本机 ifindex 不同的两个副本。运行 `cargo test --locked ha::tests::image_identity`，先观察缺少接口导致的失败。
+- [x] 从 `Store::save_with` 提取同目录原子替换，保留替换前失败与目录同步失败两种错误。HA 的初始化采用显式创建，日常打开缺文件则报错。单机 `Store::load` 继续支持新目录。仲裁和节点各持独占目录锁，文件名由程序生成。两份 HA 快照采用独立格式，暂存不写入单机 `State::pending`。
+- [x] 用 `ha::tests::strict_reopen` 在文件已替换、目录未同步处注入失败。断言普通打开缺库不创建版本 0，损坏原件保留。生成锁文件后运行 `cargo test --locked ha::tests` 和原存储测试，核对实际用例数再提交。
 
 ## 任务 2　仲裁器的版本、时间与幂等决定
 
@@ -84,3 +84,7 @@
 - [ ] 按规格七组验收逐行对照。验证备机已落盘但回执丢失、准许与换任的两种先后、迟到清理、期限前后接管、旧主离线时确认、确认已落盘或未送达两种分支。每次切换记录任期、请求及版本、原期限、两个节点的 CLI 退出码、本机应用状态和门禁。主动丢失 CLI 最终回复后，按打印的标识从新主查到同一笔决定。旧主离线时，其本机执行结果若无证据则标为未知。
 - [ ] Linux 上用 `cargo test --locked --test ha_cluster -- --ignored --test-threads=1` 运行三进程和真实转发用例。跨期限时保留活的命名空间、端点、路由事件和双栈探针。确认管理进程恢复、重复查询和重放迟到回执都不能自行解封。每轮检查实验只清理自己创建的资源。
 - [ ] 运行 `cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --locked` 和 `cargo build --locked`。再显式运行任务 4、6、7 的 Linux 用例，记录实际通过和跳过数。核对完整提交范围，在本计划追加各组结果、构建 SHA、Linux 环境及未覆盖项。PVE 任务 5 的准入依据是三进程和数据面实测记录。[后续 PVE 验收](2026-12-01-stateful-ha-pve-validation.md#离线对照与故障注入位置)
+
+## 执行与独立评审记录
+
+- **任务 1**　已复核 da0d8fa、63b1f2e、d5796b0 的完整差异。修正了首次创建 HA 快照时父目录的持久化，并保留单机目录原有权限要求。在 fe079a4 上重新运行 fmt、严格 Clippy 及本机全部 20 个测试，均通过。
