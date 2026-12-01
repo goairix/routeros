@@ -140,7 +140,12 @@ impl Backend for Linux {
             return Err(Error::other("interface identity changed"));
         }
         let entries = self.entries(r)?;
-        if add && !entries.is_empty() || !add && !(entries.len() == 1 && matches(&entries[0], r)) {
+        let expected = if add {
+            entries.is_empty()
+        } else {
+            entries.len() == 1 && matches(&entries[0], r)
+        };
+        if !expected {
             return Err(Error::other("kernel route changed before write"));
         }
         let metric = r.metric.to_string();

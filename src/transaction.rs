@@ -45,14 +45,13 @@ impl State {
             if records.format != 1 || records.context.is_empty() {
                 return Err(Error::other("unsupported route snapshot"));
             }
-            if let Some(j) = &records.journal {
-                if self.pending.as_ref().map(|p| p.version.id) != Some(j.version)
+            if let Some(j) = &records.journal
+                && (self.pending.as_ref().map(|p| p.version.id) != Some(j.version)
                     || j.changes
                         .iter()
-                        .any(|c| c.before.is_none() && c.after.is_none())
-                {
-                    return Err(Error::other("inconsistent route journal"));
-                }
+                        .any(|c| c.before.is_none() && c.after.is_none()))
+            {
+                return Err(Error::other("inconsistent route journal"));
             }
         }
         if self.confirmed.id > self.last_id

@@ -12,7 +12,7 @@ use std::{
     process::ExitCode,
 };
 
-const USAGE: &str = "routeros --state-dir DIR {serve | status | confirm ID | commit --file PATH --confirm-within 30s}";
+const USAGE: &str = "routeros --state-dir DIR {serve | status | route show | route reconcile | confirm ID | commit --file PATH --confirm-within 30s}";
 
 /// serve 在本进程管理配置；其他子命令读入参数并联系同一状态目录的服务。
 fn run() -> Result<()> {
@@ -27,6 +27,8 @@ fn run() -> Result<()> {
     let req = match (operation.to_str(), rest) {
         (Some("serve"), []) => return service::serve(dir),
         (Some("status"), []) => Request::Status,
+        (Some("route"), [action]) if action == "show" => Request::RouteShow,
+        (Some("route"), [action]) if action == "reconcile" => Request::Reconcile,
         (Some("confirm"), [id]) => Request::Confirm {
             id: id
                 .to_str()

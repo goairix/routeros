@@ -1,3 +1,8 @@
+use crate::routes::{
+    Installed,
+    linux::{self, Linux},
+    recovery::{self, Phase, Records},
+};
 use crate::{
     store::{SaveError, Store, private_dir},
     transaction::{Config, State},
@@ -6,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{Error, ErrorKind, Read, Result, Write},
+    io::{BufRead, BufReader, Error, ErrorKind, Result, Write},
     os::unix::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
@@ -33,6 +38,10 @@ const MAX_CLIENTS: usize = 32;
 pub enum Request {
     /// 查询版本、待确认编号和确认期限。
     Status,
+    /// 枚举当前命名空间所有路由表。
+    RouteShow,
+    /// 核对现场并继续上次未能完成的恢复。
+    Reconcile,
     /// 仅确认与 id 匹配的变更。
     Confirm { id: u64 },
     /// 临时应用配置，seconds 指定确认窗口的秒数。
@@ -41,22 +50,26 @@ pub enum Request {
 
 #[derive(Serialize, Deserialize)]
 enum Reply {
+    Inventory(Vec<Installed>),
+    Part(String),
+    End,
     Ok(Value),
     Err(String),
 }
 
 /// 在同一个截止时间内读完一帧，慢客户端分段发送也不会延长等待。
-fn read_frame(stream: &mut UnixStream) -> Result<Vec<u8>> {
+fn read_frame(reader: &mut BufReader<&UnixStream>) -> Result<Vec<u8>> {
     let end = Instant::now() + IO_TIMEOUT;
     let mut frame = Vec::new();
-    let mut buf = [0; 8192];
+
     loop {
         let timeout = end
             .checked_duration_since(Instant::now())
             .filter(|t| !t.is_zero())
             .ok_or_else(|| Error::new(ErrorKind::TimedOut, "incomplete frame"))?;
-        stream.set_read_timeout(Some(timeout))?;
-        let n = stream.read(&mut buf)?;
+        reader.get_ref().set_read_timeout(Some(timeout))?;
+        let buf = reader.fill_buf()?;
+        let n = buf.len();
         if n == 0 {
             return Err(Error::new(ErrorKind::UnexpectedEof, "incomplete frame"));
         }
@@ -66,6 +79,7 @@ fn read_frame(stream: &mut UnixStream) -> Result<Vec<u8>> {
             return Err(Error::other("frame exceeds 1 MiB"));
         }
         frame.extend_from_slice(&buf[..count]);
+        reader.consume(count + usize::from(newline.is_some()));
         if newline.is_some() {
             return Ok(frame);
         }
@@ -90,10 +104,37 @@ pub fn call(dir: &Path, req: Request) -> Result<Value> {
     private_dir(dir)?;
     let mut stream = UnixStream::connect(dir.join("control.sock"))?;
     send_frame(&mut stream, &req)?;
-    match serde_json::from_slice(&read_frame(&mut stream)?)? {
-        Reply::Ok(v) => Ok(v),
-        Reply::Err(msg) => Err(Error::other(msg)),
+    let mut reader = BufReader::new(&stream);
+    let mut parts = String::new();
+    loop {
+        match serde_json::from_slice(&read_frame(&mut reader)?)? {
+            Reply::Ok(v) if parts.is_empty() => return Ok(v),
+            Reply::Err(msg) => return Err(Error::other(msg)),
+            Reply::Part(chunk) => parts.push_str(&chunk),
+            Reply::End => return Ok(serde_json::from_str(&parts)?),
+            _ => return Err(Error::other("unexpected response frame")),
+        }
     }
+}
+
+/// 小响应沿用原协议；大响应按 UTF-8 边界拆分，结束帧证明整体传输完成。
+fn send_response(stream: &mut UnixStream, reply: Reply) -> Result<()> {
+    if let Reply::Ok(value) = &reply {
+        let text = serde_json::to_string(value)?;
+        if text.len() + 16 > FRAME_LIMIT {
+            let mut rest = text.as_str();
+            while !rest.is_empty() {
+                let mut n = rest.len().min(FRAME_LIMIT / 8);
+                while !rest.is_char_boundary(n) {
+                    n -= 1
+                }
+                send_frame(stream, &Reply::Part(rest[..n].into()))?;
+                rest = &rest[n..];
+            }
+            return send_frame(stream, &Reply::End);
+        }
+    }
+    send_frame(stream, &reply)
 }
 
 type Job = (Request, Sender<Reply>);
@@ -114,13 +155,20 @@ fn accept_clients(listener: UnixListener, jobs: Sender<Job>) -> Result<()> {
         thread::Builder::new().spawn(move || {
             let _slot = slot;
             let reply = (|| -> Result<Reply> {
-                let req = serde_json::from_slice(&read_frame(&mut stream)?)?;
+                let req = serde_json::from_slice(&read_frame(&mut BufReader::new(&stream))?)?;
                 let (tx, rx) = mpsc::channel();
                 jobs.send((req, tx)).map_err(Error::other)?;
                 rx.recv().map_err(Error::other)
             })()
             .unwrap_or_else(|e| Reply::Err(e.to_string()));
-            let _ = send_frame(&mut stream, &reply);
+            let reply = match reply {
+                Reply::Inventory(owned) => match linux::show(&owned) {
+                    Ok(rows) => Reply::Ok(Value::Array(rows)),
+                    Err(e) => Reply::Err(e.to_string()),
+                },
+                r => r,
+            };
+            let _ = send_response(&mut stream, reply);
         })?;
     }
     Ok(())
@@ -136,13 +184,33 @@ fn wall_ms() -> Result<u64> {
 }
 
 fn status(s: &State) -> Value {
-    json!({"current_version":s.active().id,"confirmed_version":s.confirmed.id,
+    let mut v = json!({"current_version":s.active().id,"confirmed_version":s.confirmed.id,
         "pending_id":s.pending.as_ref().map(|p|p.version.id),
-        "deadline_ms":s.pending.as_ref().map(|p|p.deadline_ms)})
+        "deadline_ms":s.pending.as_ref().map(|p|p.deadline_ms)});
+    if let Some(records) = &s.routes {
+        v["route_phase"] = json!(records.journal.as_ref().map(|j| j.phase));
+        v["route_conflicts"] = json!(
+            records
+                .journal
+                .iter()
+                .flat_map(|j| j.changes.iter().filter_map(|c| c.conflict.as_ref()))
+                .collect::<Vec<_>>()
+        );
+    }
+    v
+}
+
+fn verify_routes(owned: &[Installed]) -> Result<()> {
+    for i in owned {
+        recovery::check(&Linux, &i.route, Some(i))?;
+    }
+    Ok(())
 }
 
 /// 串行协调事务状态、到期检查和快照提交。
 struct Manager {
+    writer: Option<UnixListener>,
+    route_error: Option<String>,
     store: Store,
     state: State,
     // Keep the original monotonic budget even when the wall clock goes backwards.
@@ -161,19 +229,173 @@ impl Manager {
             )
         });
         let mut manager = Self {
+            writer: None,
+            route_error: None,
             state,
             store,
             budget,
         };
+        if manager.state.routes.is_some() {
+            if let Err(e) = manager.context_ok() {
+                manager.route_error = Some(e.to_string());
+                manager.budget = None;
+            } else if manager
+                .state
+                .routes
+                .as_ref()
+                .and_then(|r| r.journal.as_ref())
+                .is_some_and(|j| j.phase != Phase::Pending)
+            {
+                manager.undo_routes()?;
+            } else if let Some(r) = &manager.state.routes
+                && r.journal.is_none()
+            {
+                manager.route_error = verify_routes(&r.owned).err().map(|e| e.to_string());
+            }
+        }
         manager.expire(now)?;
         Ok(manager)
     }
 
+    /// 在首次写入前占用命名空间锁，同一状态目录内的只读查询无需权限升级。
+    fn acquire_routes(&mut self) -> Result<String> {
+        if self.writer.is_none() {
+            self.writer = Some(linux::writer_lock()?);
+        }
+        linux::context()
+    }
+
+    fn context_ok(&mut self) -> Result<()> {
+        let context = self.acquire_routes()?;
+        if self
+            .state
+            .routes
+            .as_ref()
+            .is_some_and(|r| r.context != context)
+        {
+            return Err(Error::other(
+                "routing namespace or host boot changed; verify deployment identity",
+            ));
+        }
+        Ok(())
+    }
+
+    fn persist(&mut self, state: State) -> Result<()> {
+        self.store.save(&state).map_err(SaveError::into_io)?;
+        self.state = state;
+        Ok(())
+    }
+
+    /// 恢复发生冲突时保留 journal 与待确认版本，防止下一笔配置覆盖证据。
+    fn undo_routes(&mut self) -> Result<bool> {
+        if let Err(e) = self.context_ok() {
+            self.route_error = Some(e.to_string());
+            self.budget = None;
+            return Ok(false);
+        }
+        let mut j = self.state.routes.as_ref().unwrap().journal.clone().unwrap();
+        let clean = recovery::rollback(&Linux, &mut j, |progress| {
+            self.state.routes.as_mut().unwrap().journal = Some(progress.clone());
+            self.store.save(&self.state).map_err(SaveError::into_io)
+        })?;
+        self.budget = None;
+        if clean {
+            self.state.routes.as_mut().unwrap().journal = None;
+            self.state.pending = None;
+            self.route_error = None;
+            self.store.save(&self.state).map_err(SaveError::into_io)?;
+        }
+        Ok(clean)
+    }
+
+    fn route_commit(
+        &mut self,
+        mut config: Config,
+        seconds: u64,
+        now: u64,
+        start: Instant,
+    ) -> Result<Reply> {
+        let context = match self.acquire_routes() {
+            Ok(v) => v,
+            Err(e) => return Ok(Reply::Err(e.to_string())),
+        };
+        let mut next = self.state.clone();
+        let records = next.routes.get_or_insert_with(|| Records {
+            context: context.clone(),
+            format: 1,
+            owned: vec![],
+            journal: None,
+        });
+        if records.context != context {
+            return Ok(Reply::Err("routing context changed".into()));
+        }
+        let owned = records.owned.clone();
+        let old = owned.iter().map(|i| i.route.clone()).collect::<Vec<_>>();
+        let routes = match crate::routes::desired(&config, &old) {
+            Ok(r) => r,
+            Err(e) => return Ok(Reply::Err(e.to_string())),
+        };
+        config.insert("routes".into(), serde_json::value::to_raw_value(&routes)?);
+        if let Err(e) = next.commit(config, seconds, now) {
+            return Ok(Reply::Err(e.to_string()));
+        }
+        let mut j = match recovery::prepare(&Linux, next.last_id, &owned, &routes) {
+            Ok(j) => j,
+            Err(e) => return Ok(Reply::Err(e.to_string())),
+        };
+        let deadline = next.pending.as_ref().unwrap().deadline_ms;
+        let expired = || {
+            start.elapsed() >= Duration::from_secs(seconds)
+                || wall_ms().map_or(true, |v| v >= deadline)
+        };
+        if expired() {
+            return Ok(Reply::Err(
+                "confirmation deadline reached during preflight".into(),
+            ));
+        }
+        next.routes.as_mut().unwrap().journal = Some(j.clone());
+        self.persist(next)?;
+        let result = recovery::apply(
+            &Linux,
+            &mut j,
+            |progress| {
+                self.state.routes.as_mut().unwrap().journal = Some(progress.clone());
+                self.store.save(&self.state).map_err(SaveError::into_io)
+            },
+            expired,
+        )?;
+        let verified = result.and_then(|()| verify_routes(&j.desired));
+        if verified.is_err() || expired() {
+            let reason = verified
+                .err()
+                .map_or_else(|| "confirmation deadline reached".into(), |e| e.to_string());
+            let clean = self.undo_routes()?;
+            return Ok(Reply::Err(format!("{reason}; rollback complete: {clean}")));
+        }
+        j.phase = Phase::Pending;
+        self.state.routes.as_mut().unwrap().journal = Some(j);
+        self.store.save(&self.state).map_err(SaveError::into_io)?;
+        self.budget = Some((start, Duration::from_secs(seconds)));
+        Ok(Reply::Ok(status(&self.state)))
+    }
     /// 比较持久化的绝对期限与本次运行的单调计时，任一到期即回滚。
     fn expire(&mut self, now: u64) -> Result<()> {
         let due = self
             .budget
             .is_some_and(|(start, total)| start.elapsed() >= total);
+        if let Some(j) = self.state.routes.as_ref().and_then(|r| r.journal.as_ref()) {
+            if j.phase == Phase::Pending
+                && self.route_error.is_none()
+                && self
+                    .state
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| now >= p.deadline_ms || due)
+            {
+                self.undo_routes()?;
+            }
+            return Ok(());
+        }
         if self.state.expire(now, due) {
             self.store.save(&self.state).map_err(SaveError::into_io)?;
             self.budget = None;
@@ -185,18 +407,93 @@ impl Manager {
     fn handle(&mut self, req: Request) -> Result<Reply> {
         let now = wall_ms()?;
         self.expire(now)?;
-        if matches!(req, Request::Status) {
-            return Ok(Reply::Ok(status(&self.state)));
+        let journal = self.state.routes.as_ref().and_then(|r| r.journal.as_ref());
+        match req {
+            Request::Status => {
+                let mut v = status(&self.state);
+                if let Some(err) = &self.route_error {
+                    v["route_error"] = json!(err)
+                }
+                return Ok(Reply::Ok(v));
+            }
+            Request::RouteShow => {
+                let owned = self
+                    .state
+                    .routes
+                    .as_ref()
+                    .filter(|r| linux::context().is_ok_and(|c| c == r.context))
+                    .map(|r| {
+                        if let Some(j) = &r.journal
+                            && j.phase == Phase::Pending
+                        {
+                            j.desired.clone()
+                        } else {
+                            r.owned.clone()
+                        }
+                    })
+                    .unwrap_or_default();
+                return Ok(Reply::Inventory(owned));
+            }
+            Request::Reconcile => {
+                if self.state.routes.is_none() {
+                    return Ok(Reply::Ok(status(&self.state)));
+                }
+                let phase = journal.map(|j| j.phase);
+                if let Err(e) = self.context_ok() {
+                    return Ok(Reply::Err(e.to_string()));
+                }
+                if phase.is_some_and(|p| p != Phase::Pending) {
+                    if !self.undo_routes()? {
+                        return Ok(Reply::Err("unresolved routes; see status".into()));
+                    }
+                } else if phase.is_none()
+                    && let Err(e) = verify_routes(&self.state.routes.as_ref().unwrap().owned)
+                {
+                    self.route_error = Some(e.to_string());
+                    return Ok(Reply::Err(e.to_string()));
+                }
+                self.route_error = None;
+                return Ok(Reply::Ok(status(&self.state)));
+            }
+            _ => (),
+        }
+        if self.route_error.is_some() || journal.is_some_and(|j| j.phase != Phase::Pending) {
+            return Ok(Reply::Err(
+                "unresolved routes; see status and route reconcile".into(),
+            ));
         }
         let start = Instant::now();
+        if let Request::Commit { config, .. } = &req
+            && (config.contains_key("routes") || self.state.routes.is_some())
+        {
+            let Request::Commit { config, seconds } = req else {
+                unreachable!()
+            };
+            return self.route_commit(config, seconds, now, start);
+        }
+        if let Request::Confirm { id } = &req
+            && let Some(j) = journal
+            && *id == j.version
+        {
+            if let Err(e) = verify_routes(&j.desired) {
+                return Ok(Reply::Err(e.to_string()));
+            }
+            self.expire(wall_ms()?)?;
+        }
         let mut candidate = self.state.clone();
         let update = match req {
-            Request::Status => unreachable!(),
+            Request::Status | Request::RouteShow | Request::Reconcile => unreachable!(),
             Request::Commit { config, seconds } => candidate.commit(config, seconds, now),
             Request::Confirm { id } => candidate.confirm(id),
         };
         if let Err(e) = update {
             return Ok(Reply::Err(e.to_string()));
+        }
+        if candidate.pending.is_none()
+            && let Some(r) = candidate.routes.as_mut()
+            && let Some(j) = r.journal.take()
+        {
+            r.owned = j.desired
         }
         match self.store.save(&candidate) {
             Ok(()) => (),
