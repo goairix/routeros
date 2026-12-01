@@ -23,14 +23,6 @@ pub fn private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 相对单组件路径的 parent 是空路径，打开目录时须使用当前目录。
-fn snapshot_parent(dir: &Path) -> &Path {
-    match dir.parent() {
-        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
-        parent => parent.unwrap_or(dir),
-    }
-}
-
 /// 持有状态目录的独占锁，负责加载和原子替换快照。
 pub struct Store {
     dir: PathBuf,
@@ -87,23 +79,10 @@ impl SaveError {
 impl Store {
     /// 取得锁后才清理上次中断遗留的临时文件。
     pub fn open(dir: &Path) -> Result<Self> {
-        Self::open_with_parent_sync(dir, |parent| File::open(parent)?.sync_all())
-    }
-
-    fn open_with_parent_sync(
-        dir: &Path,
-        sync_parent: impl FnOnce(&Path) -> Result<()>,
-    ) -> Result<Self> {
         match DirBuilder::new().mode(0o700).create(dir) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
             result => result?,
         }
-        // 首个锁文件只在父目录同步后创建。上次同步失败留下的空目录也会重试。
-        match Self::open_existing(dir) {
-            Err(e) if e.kind() == ErrorKind::NotFound => (),
-            result => return result,
-        }
-        sync_parent(snapshot_parent(dir))?;
         Self::lock(dir, true)
     }
 
@@ -189,7 +168,13 @@ impl Store {
         state: &T,
     ) -> std::result::Result<(), SaveError> {
         match fs::symlink_metadata(self.dir.join(kind.name())) {
-            Err(e) if e.kind() == ErrorKind::NotFound => self.write_ha(kind, state),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                // 单机锁可早于 HA 引导存在；每次创建 HA 快照都须先保证目录项持久。
+                // 让文件系统解析实际父目录，也支持单组件相对路径及结尾的 ..。
+                self.sync_directory_at(&self.dir.join(".."))
+                    .map_err(SaveError::Before)?;
+                self.write_ha(kind, state)
+            }
             Err(e) => Err(SaveError::Before(e)),
             Ok(_) => Err(SaveError::Before(ErrorKind::AlreadyExists.into())),
         }
@@ -229,11 +214,15 @@ impl Store {
 
     /// 目录同步成功后，才可将已验证的现有快照视为持久决定。
     pub fn sync_directory(&self) -> Result<()> {
+        self.sync_directory_at(&self.dir)
+    }
+
+    fn sync_directory_at(&self, dir: &Path) -> Result<()> {
         #[cfg(test)]
         if self.fail_directory_sync {
             return Err(Error::other("injected directory sync failure"));
         }
-        File::open(&self.dir)?.sync_all()
+        File::open(dir)?.sync_all()
     }
 
     pub fn save(&self, state: &State) -> std::result::Result<(), SaveError> {
@@ -271,30 +260,52 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn first_lock_requires_durable_directory_even_on_retry() {
-        // 单组件相对路径的父目录必须解析为当前目录。
-        assert_eq!(snapshot_parent(Path::new("state")), Path::new("."));
-        let tmp = std::env::temp_dir();
-        let dir = tmp.join(format!("routeros-parent-sync-{}", std::process::id()));
-        let fail = |parent: &Path| {
-            assert_eq!(parent, tmp);
-            Err(Error::other("injected parent sync failure"))
-        };
-        let first = Store::open_with_parent_sync(&dir, fail);
-        assert!(
-            first.is_err(),
-            "directory sync failure must prevent lock creation"
-        );
-        assert!(dir.is_dir());
-        assert!(!dir.join("state.lock").exists());
-        assert!(Store::open_existing(&dir).is_err());
-        assert!(Store::open_with_parent_sync(&dir, fail).is_err());
-        assert!(!dir.join("state.lock").exists());
-        drop(Store::open(&dir).unwrap());
-        drop(
-            Store::open_with_parent_sync(&dir, |_| panic!("existing lock needs no parent sync"))
-                .unwrap(),
-        );
+    fn single_node_opens_with_write_and_search_permission_on_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = std::env::temp_dir().join(format!("routeros-wx-{}", std::process::id()));
+        DirBuilder::new().mode(0o300).create(&parent).unwrap();
+        let dir = parent.join("state");
+        // 在恢复测试目录权限之前，普通入口须能建目录、建锁及保存初始状态。
+        let lacks_read = File::open(&parent).is_err(); // root 常可绕过目录权限。
+        let opened = Store::open(&dir).and_then(|mut s| {
+            s.load()?;
+            let authority = s.create_ha(HaSnapshot::Authority, &41);
+            drop(s);
+            fs::create_dir(dir.join("child"))?;
+            let mut alias = Store::open_existing(&dir.join("child/.."))?;
+            Ok([authority, alias.create_ha(HaSnapshot::Replica, &41)])
+        });
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&parent).unwrap();
+        let ha_results = opened.expect("standalone init in a wx parent");
+        if lacks_read {
+            for result in ha_results {
+                assert!(
+                    matches!(result, Err(SaveError::Before(e)) if e.kind() == ErrorKind::PermissionDenied)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ha_init_requires_parent_sync_even_with_existing_lock() {
+        let dir = std::env::temp_dir().join(format!("routeros-parent-sync-{}", std::process::id()));
+        let mut store = Store::open(&dir).unwrap();
+        let kind = HaSnapshot::Authority;
+        // 单机已有锁也不能证明父目录已同步。失败期间不得创建 HA 快照。
+        for _ in 0..2 {
+            store.fail_directory_sync = true;
+            let created = store.create_ha(kind, &41);
+            assert!(matches!(created, Err(SaveError::Before(_))), "{created:?}");
+            assert_eq!(
+                store.read_ha::<u64>(kind).unwrap_err().kind(),
+                ErrorKind::NotFound
+            );
+            drop(store);
+            store = Store::open_existing(&dir).unwrap();
+        }
+        store.create_ha(kind, &41).unwrap();
+        assert_eq!(store.read_ha::<u64>(kind).unwrap(), 41);
         fs::remove_dir_all(dir).unwrap();
     }
 
