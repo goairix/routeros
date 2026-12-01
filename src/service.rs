@@ -226,6 +226,8 @@ fn verify_routes(owned: &[Installed]) -> Result<()> {
 struct Manager {
     writer: Option<UnixListener>,
     route_error: Option<String>,
+    /// 目录同步失败后，内存不能作为继续写入的依据。
+    storage_uncertain: bool,
     store: Store,
     state: State,
     // Keep the original monotonic budget even when the wall clock goes backwards.
@@ -246,6 +248,7 @@ impl Manager {
         let mut manager = Self {
             writer: None,
             route_error: None,
+            storage_uncertain: false,
             state,
             store,
             budget,
@@ -305,6 +308,12 @@ impl Manager {
             .and_then(|r| r.restore_queue.last())
             .cloned()
         {
+            if !linux::interface_ready(&old.route.dev)? {
+                return Err(Error::other(format!(
+                    "waiting for interface {}",
+                    old.route.dev
+                )));
+            }
             let current = Linux.identify(&old.route)?;
             if old.device.is_none()
                 || old.device != current.device
@@ -328,7 +337,10 @@ impl Manager {
     }
 
     fn persist(&mut self, state: State) -> Result<()> {
-        self.store.save(&state).map_err(SaveError::into_io)?;
+        if let Err(e) = self.store.save(&state) {
+            self.storage_uncertain = matches!(e, SaveError::After(_));
+            return Err(e.into_io());
+        }
         self.state = state;
         Ok(())
     }
@@ -428,6 +440,9 @@ impl Manager {
     }
     /// 比较持久化的绝对期限与本次运行的单调计时，任一到期即回滚。
     fn expire(&mut self, now: u64) -> Result<()> {
+        if self.storage_uncertain {
+            return Err(Error::other("route storage uncertain; restart required"));
+        }
         let due = self
             .budget
             .is_some_and(|(start, total)| start.elapsed() >= total);
@@ -526,7 +541,11 @@ impl Manager {
             let Request::Commit { config, seconds } = req else {
                 unreachable!()
             };
-            return self.route_commit(config, seconds, now, start);
+            let result = self.route_commit(config, seconds, now, start);
+            if self.state.routes.is_none() {
+                self.writer = None;
+            }
+            return result;
         }
         if let Request::Confirm { id } = &req
             && let Some(j) = journal

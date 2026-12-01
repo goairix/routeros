@@ -326,4 +326,27 @@ fn multipath_inventory_writer_exclusion_and_update() {
     );
     assert!(paths("-4", dst).contains("192.0.2.2"));
     assert!(lab.cli(&["status"])["pending_id"].is_null());
+    let clear = good(lab.commit(vec![], "2s"));
+    let pending = serde_json::from_str::<Value>(&clear).unwrap()["pending_id"].to_string();
+    ip(&[
+        "route",
+        "add",
+        dst,
+        "via",
+        "192.0.2.9",
+        "dev",
+        "wan0",
+        "metric",
+        "42",
+    ]);
+    assert!(
+        !lab.cmd()
+            .args(["confirm", &pending])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    lab.wait(|| lab.cli(&["status"])["route_phase"] == "conflict");
+    assert!(paths("-4", dst).contains("192.0.2.9"));
 }

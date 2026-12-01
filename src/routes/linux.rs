@@ -175,15 +175,31 @@ impl Backend for Linux {
     }
 }
 
+/// 跨启动恢复要等待接口已启用，避免在尚未就绪的硬件上留下半套配置。
+pub fn interface_ready(dev: &str) -> Result<bool> {
+    let links = rows(&["-j", "link", "show", "dev", dev])?;
+    Ok(links
+        .first()
+        .and_then(|v| v["flags"].as_array())
+        .is_some_and(|flags| flags.iter().any(|v| v == "UP")))
+}
+
 /// 展示全表原始属性，同时附上地址族和可核对的受管状态。
 pub fn show(owned: &[Installed]) -> Result<Vec<Value>> {
     let mut output = Vec::new();
     for (fam, name) in [("-4", "ipv4"), ("-6", "ipv6")] {
-        for row in rows(&["-j", "-N", fam, "route", "show", "table", "all"])? {
+        for mut row in rows(&["-j", "-N", fam, "route", "show", "table", "all"])? {
             let managed = owned
                 .iter()
                 .filter(|i| i.route.v6() == (fam == "-6") && matches(&row, &i.route))
                 .any(|i| Linux.identify(&i.route).is_ok_and(|actual| actual == *i));
+            if let Some(fields) = row.as_object_mut() {
+                fields.entry("table").or_insert(json!(254));
+                fields.entry("type").or_insert(json!("unicast"));
+                if fam == "-4" {
+                    fields.entry("metric").or_insert(json!(0));
+                }
+            }
             output.push(json!({"family":name,"managed":managed,"route":row}));
         }
     }

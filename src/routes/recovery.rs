@@ -237,11 +237,15 @@ pub fn rollback(
     save(j)?;
     for idx in (0..j.changes.len()).rev() {
         let c = j.changes[idx].clone();
-        if c.step == Step::Restored {
+        if c.step == Step::Restored && check(b, c.route(), c.before.as_ref()).is_ok() {
+            if c.conflict.is_some() {
+                j.changes[idx].conflict = None;
+                save(j)?;
+            }
             continue;
         }
         let mut result = Ok(());
-        if c.step != Step::Planned && check(b, c.route(), c.before.as_ref()).is_err() {
+        if check(b, c.route(), c.before.as_ref()).is_err() {
             let mut vacant = matches!(c.step, Step::Removed | Step::UndoAdding | Step::Adding)
                 || (c.step == Step::Applied && c.after.is_none());
             if let Some(after) = &c.after
@@ -298,7 +302,10 @@ pub fn rollback(
         }
         save(j)?;
     }
-    let clean = j.changes.iter().all(|c| c.step == Step::Restored);
+    let clean = j
+        .changes
+        .iter()
+        .all(|c| c.step == Step::Restored && c.conflict.is_none());
     if !clean {
         j.phase = Phase::Conflict;
         save(j)?
@@ -367,5 +374,62 @@ mod tests {
         b.0.borrow_mut().clear();
         assert!(rollback(&b, &mut disk, |_| Ok(())).unwrap());
         assert!(rollback(&b, &mut disk, |_| Ok(())).unwrap());
+    }
+    #[test]
+    fn interruption_at_each_snapshot_boundary_converges_or_reports_conflict() {
+        // 对同键更换接口，枚举每一个实际保存点，分别模拟替换快照前后中断。
+        for undo in [false, true] {
+            for written in [false, true] {
+                for stop in 1.. {
+                    let b = Kernel::default();
+                    let old = Route {
+                        destination: "192.0.2.0/24".into(),
+                        dev: "wan0".into(),
+                        via: None,
+                        metric: 10,
+                    };
+                    let new = Route {
+                        dev: "wan1".into(),
+                        ..old.clone()
+                    };
+                    let installed = b.identify(&old).unwrap();
+                    b.change(&installed, true).unwrap();
+                    let mut j = prepare(&b, 2, std::slice::from_ref(&installed), &[new]).unwrap();
+                    if undo {
+                        apply(&b, &mut j, |_| Ok(()), || false).unwrap().unwrap();
+                    }
+                    let mut disk = j.clone();
+                    let mut calls = 0;
+                    let interrupt = |next: &Journal| {
+                        calls += 1;
+                        if calls != stop || written {
+                            disk = next.clone()
+                        }
+                        if calls == stop {
+                            Err(Error::other("simulated interruption"))
+                        } else {
+                            Ok(())
+                        }
+                    };
+                    let interrupted = if undo {
+                        rollback(&b, &mut j, interrupt).is_err()
+                    } else {
+                        apply(&b, &mut j, interrupt, || false).is_err()
+                    };
+                    if !interrupted {
+                        break;
+                    }
+                    let mut restarted: Journal =
+                        serde_json::from_slice(&serde_json::to_vec(&disk).unwrap()).unwrap();
+                    if !rollback(&b, &mut restarted, |_| Ok(())).unwrap() {
+                        assert_eq!(restarted.phase, Phase::Conflict);
+                        assert!(restarted.changes[0].conflict.is_some());
+                        b.change(&installed, true).unwrap(); // 管理员核对并恢复旧值。
+                    }
+                    assert!(rollback(&b, &mut restarted, |_| Ok(())).unwrap());
+                    check(&b, &old, Some(&installed)).unwrap();
+                }
+            }
+        }
     }
 }
