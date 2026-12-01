@@ -101,3 +101,19 @@ mod tests {
         }
     }
 }
+
+pub mod linux;
+/// 内核应答后保存的接口身份，防止同名接口重建后误删条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Installed {
+    pub route: Route,
+    pub ifindex: u32,
+    pub address: String,
+}
+
+/// 读取内核快照并逐条修改；模拟测试与真实 iproute2 使用相同的恢复流程。
+pub trait Backend {
+    fn entries(&self, route: &Route) -> Result<Vec<serde_json::Value>>;
+    fn identify(&self, route: &Route) -> Result<Installed>;
+    fn change(&self, entry: &Installed, add: bool) -> Result<()>;
+}
