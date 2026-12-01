@@ -2,7 +2,7 @@
 
 **评审建议**　保留一个 Rust Cargo 包和一个 `routeros` 二进制。每台路由器运行一个负责配置的管理进程，Linux 内核转发数据包。新增业务按职责分模块。双机模式增加对端管理进程和独立仲裁器。这个边界沿用已实现的单机事务，也允许更换动态协议引擎。
 
-代码现状以提交 `c9408f2` 为基线。单机配置和静态路由已有 Rust 实现，双机配置复制已形成实施计划，动态协议和网关组件已有 PVE 实验记录。[HA 实施计划](superpowers/plans/2026-12-01-ha-config-replication-implementation.md) · [PVE 实测](validation/2026-12-01-pve-ha.md)
+代码现状以提交 `c9408f2` 为基线。单机配置和静态路由已有 Rust 实现，双机配置复制已形成实施计划，动态协议和网关组件已有 PVE 实验记录。[交互 CLI 风格评估](cli-style-evaluation.md) · [HA 实施计划](superpowers/plans/2026-12-01-ha-config-replication-implementation.md) · [PVE 实测](validation/2026-12-01-pve-ha.md)
 
 ## 进程与数据流
 
