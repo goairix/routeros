@@ -66,14 +66,20 @@ pub fn desired(config: &Config, owned: &[Route]) -> Result<Vec<Route>> {
         return Ok(owned.to_vec());
     };
     let mut routes: Vec<Route> = serde_json::from_str(raw.get())?;
+    normalize_routes(&mut routes)?;
+    Ok(routes)
+}
+
+/// 规范化逐条路由并拒绝重复键，保留调用方提交顺序。
+pub(crate) fn normalize_routes(routes: &mut [Route]) -> Result<()> {
     let mut keys = BTreeSet::new();
-    for r in &mut routes {
+    for r in routes {
         r.normalize()?;
         if !keys.insert((r.destination.clone(), r.metric)) {
             return Err(Error::other("duplicate route key"));
         }
     }
-    Ok(routes)
+    Ok(())
 }
 
 #[cfg(test)]

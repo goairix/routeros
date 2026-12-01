@@ -1,7 +1,8 @@
 use crate::transaction::State;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{Error, ErrorKind, Result, Write},
+    io::{BufReader, Error, ErrorKind, Result, Write},
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -31,6 +32,31 @@ pub struct Store {
     pub fail_directory_sync: bool,
 }
 
+/// 节点和仲裁器的快照有独立文件名，头部再次绑定角色，防止互换文件。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HaSnapshot {
+    Authority,
+    Replica,
+}
+
+impl HaSnapshot {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Authority => "ha-authority.json",
+            Self::Replica => "ha-replica.json",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot<T> {
+    role: HaSnapshot,
+    format: u32,
+    state: T,
+}
+
 #[derive(Debug)]
 pub enum SaveError {
     /// 替换前失败，原快照仍有效，服务可继续处理请求。
@@ -57,9 +83,18 @@ impl Store {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
             result => result?,
         }
+        Self::lock(dir, true)
+    }
+
+    /// 仅打开已初始化的目录及其原锁，缺失时不重建。
+    pub fn open_existing(dir: &Path) -> Result<Self> {
+        Self::lock(dir, false)
+    }
+
+    fn lock(dir: &Path, create: bool) -> Result<Self> {
         private_dir(dir)?;
         let lock = OpenOptions::new()
-            .create(true)
+            .create(create)
             .truncate(false)
             .read(true)
             .write(true)
@@ -113,21 +148,82 @@ impl Store {
         Ok(state)
     }
 
-    /// 同步临时文件、原子替换快照并同步目录，三步完成后才报告成功。
-    pub fn save(&self, state: &State) -> std::result::Result<(), SaveError> {
-        self.save_with(state, |dir| {
-            #[cfg(test)]
-            if self.fail_directory_sync {
-                return Err(Error::other("injected directory sync failure"));
-            }
-            File::open(dir)?.sync_all()
-        })
+    /// 必读且校验 HA 头部。旧单机快照或空目录不能替代缺失的 HA 决定。
+    pub fn read_ha<T: DeserializeOwned>(&self, kind: HaSnapshot) -> Result<T> {
+        let path = self.dir.join(kind.name());
+        if !fs::symlink_metadata(&path)?.is_file() {
+            return Err(Error::other("HA snapshot must be a regular file"));
+        }
+        let snapshot: Snapshot<T> = serde_json::from_reader(BufReader::new(File::open(path)?))?;
+        if snapshot.role != kind || snapshot.format != 1 {
+            return Err(Error::other("unexpected HA snapshot role or format"));
+        }
+        Ok(snapshot.state)
     }
 
-    fn save_with(
+    /// 仅引导时调用；已存在的任何目录项都属于需保留的现场。
+    pub fn create_ha<T: Serialize>(
+        &mut self,
+        kind: HaSnapshot,
+        state: &T,
+    ) -> std::result::Result<(), SaveError> {
+        match fs::symlink_metadata(self.dir.join(kind.name())) {
+            Err(e) if e.kind() == ErrorKind::NotFound => self.write_ha(kind, state),
+            Err(e) => Err(SaveError::Before(e)),
+            Ok(_) => Err(SaveError::Before(ErrorKind::AlreadyExists.into())),
+        }
+    }
+
+    /// 已持锁的写入者更新先前验证过的快照；缺库时拒绝重新初始化。
+    pub fn save_ha<T: Serialize>(
+        &mut self,
+        kind: HaSnapshot,
+        state: &T,
+    ) -> std::result::Result<(), SaveError> {
+        if !fs::symlink_metadata(self.dir.join(kind.name()))
+            .map_err(SaveError::Before)?
+            .is_file()
+        {
+            return Err(SaveError::Before(Error::other(
+                "HA snapshot must be a regular file",
+            )));
+        }
+        self.write_ha(kind, state)
+    }
+
+    fn write_ha<T: Serialize>(
         &self,
-        state: &State,
-        sync_dir: impl FnOnce(&Path) -> Result<()>,
+        role: HaSnapshot,
+        state: &T,
+    ) -> std::result::Result<(), SaveError> {
+        self.replace(
+            role.name(),
+            &Snapshot {
+                role,
+                format: 1,
+                state,
+            },
+        )
+    }
+
+    /// 目录同步成功后，才可将已验证的现有快照视为持久决定。
+    pub fn sync_directory(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.fail_directory_sync {
+            return Err(Error::other("injected directory sync failure"));
+        }
+        File::open(&self.dir)?.sync_all()
+    }
+
+    pub fn save(&self, state: &State) -> std::result::Result<(), SaveError> {
+        self.replace("state.json", state)
+    }
+
+    /// 单目录独占写入者共用临时文件；rename 之后的错误不能报告为替换失败。
+    fn replace<T: Serialize>(
+        &self,
+        name: &str,
+        snapshot: &T,
     ) -> std::result::Result<(), SaveError> {
         let temp = self.dir.join("state.tmp");
         let mut f = OpenOptions::new()
@@ -137,15 +233,15 @@ impl Store {
             .open(&temp)
             .map_err(SaveError::Before)?;
         let mut replace = || -> Result<()> {
-            f.write_all(&serde_json::to_vec(state)?)?;
+            f.write_all(&serde_json::to_vec(snapshot)?)?;
             f.sync_all()?;
-            fs::rename(&temp, self.dir.join("state.json"))
+            fs::rename(&temp, self.dir.join(name))
         };
         if let Err(e) = replace() {
             let _ = fs::remove_file(temp);
             return Err(SaveError::Before(e));
         }
-        sync_dir(&self.dir).map_err(SaveError::After)
+        self.sync_directory().map_err(SaveError::After)
     }
 }
 #[cfg(test)]
@@ -157,7 +253,7 @@ mod tests {
     fn store_recovers_and_distinguishes_save_failures() {
         let dir = std::env::temp_dir().join(format!("routeros-store-{}", std::process::id()));
         DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        let store = Store::open(&dir).unwrap();
+        let mut store = Store::open(&dir).unwrap();
         let mut s = store.load().unwrap();
         s.commit(serde_json::from_value(json!({"n":1})).unwrap(), 10, 1000)
             .unwrap();
@@ -165,7 +261,8 @@ mod tests {
         assert!(matches!(store.save(&s), Err(SaveError::Before(_))));
         assert_eq!(store.load().unwrap().active().id, 0);
         fs::remove_dir(dir.join("state.tmp")).unwrap();
-        let result = store.save_with(&s, |_| Err(Error::other("directory sync failed")));
+        store.fail_directory_sync = true;
+        let result = store.save(&s);
         assert!(matches!(result, Err(SaveError::After(_))));
         drop(store);
         let store = Store::open(&dir).unwrap();
