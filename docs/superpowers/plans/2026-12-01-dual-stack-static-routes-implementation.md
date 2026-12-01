@@ -85,4 +85,17 @@
 
 独立 CLI 演示中，提交版本 1 后，`ip -j -4 route get 198.51.100.7` 返回下一跳 192.0.2.1、出口 wan0；`ip -j -6 route get 2001:db8:2::7` 返回直连出口 wan0 和 metric 42。等待 2 秒确认窗口到期后，两次 exact 查询均返回空数组，status 返回当前版本 0。
 
-运行时需 Linux iproute2、GNU timeout 和写目标命名空间所需的权限。IPv6 metric 0 按内核默认值 1024 归一化。跨主机启动的自动重装限于能核验同一部署、硬件总线路径及网卡地址的已确认配置，条件不满足时报告错误并等待处理。已测试服务进程重启；真实主机断电重启、x86-64 实体机和 PVE 尚未实测。同属性外部删除再重建存在来源识别限制，路由批量写入期间可能短暂出现中间选路状态。
+运行时需 Linux iproute2、GNU timeout 和写目标命名空间所需的权限。IPv6 metric 0 按内核默认值 1024 归一化。跨主机启动的自动重装限于能核验同一部署、硬件总线路径及网卡地址的已确认配置，条件不满足时报告错误并等待处理。已测试服务进程重启；该轮尚未覆盖真实主机断电重启、x86-64 实体机和 PVE。同属性外部删除再重建存在来源识别限制，路由批量写入期间可能短暂出现中间选路状态。
+
+## PVE x86-64 补充验证 · 2026-12-01
+
+对提交 `0e56bc1a53a116fdfbefeb60fe5b39f3b06103b5` 按 Cargo.lock 构建 Linux amd64 release，校验来宾中的可执行文件 SHA-256。在 VM 222 的 Ubuntu 24.04.3、Linux 6.8.0-88-generic、iproute2 6.1.0 下运行 linux_static_routes 测试程序，各用例使用独立网络命名空间。
+
+| 用例 | 结果 |
+| --- | --- |
+| dual_stack_commit_conflict_and_expiry | 通过 |
+| interruption_during_apply_and_rollback | 通过 |
+| multipath_inventory_writer_exclusion_and_update | 通过 |
+| partial_failure_and_external_drift | 通过 |
+
+共 4 项通过、0 项失败，测试程序报告耗时 14.10 秒。该轮验证覆盖 PVE 来宾内的静态路由管理与配置恢复。实体机断电、双机 NAT 接管和万兆吞吐仍待各自的集成验收。
