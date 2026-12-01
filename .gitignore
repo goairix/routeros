@@ -1,0 +1,17 @@
+# IDE
+.idea
+.vscode
+
+# AI Coding
+.codex
+.agents
+.cluade
+
+# Rust build artifacts
+/target/
+
+.env
+.env.*
+
+.DS_Store
+*/.DS_Store
