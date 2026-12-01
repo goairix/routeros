@@ -11,6 +11,7 @@
 .pi
 .teamai
 .workbuddy
+.superpowers
 
 # Rust build artifacts
 /target/
