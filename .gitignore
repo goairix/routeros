@@ -5,7 +5,12 @@
 # AI Coding
 .codex
 .agents
-.cluade
+.claude
+.codebuddy
+.cursor
+.pi
+.teamai
+.workbuddy
 
 # Rust build artifacts
 /target/
