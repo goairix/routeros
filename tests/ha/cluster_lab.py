@@ -165,6 +165,48 @@ def shared_addresses_follow_fenced_owner(lab):
     address_handover(lab, expire=False)
 
 
+def takeover_blocks_on_duplicate_ipv6_gateway(lab):
+    """WAN 上的 IPv6 网关已被占用时，备机必须报告冲突并保持双栈转发关闭。"""
+    vips = [{"dev": f"eth{net}", "cidr": f"fd42:{net}::99/64"} for net in (1, 2)]
+    lab.confirm(
+        lab.commit(
+            {"interface_addresses": {"format": 1, "nodes": {}, "virtual": vips}},
+            "dad-takeover",
+        )
+    )
+    lab.stop(lab.nodes["a"])
+    # 先断开旧主的 WAN 端口，让独立业务端正常完成 DAD 并成为地址的实际持有者。
+    lab.ip("f", "link", "set", "a2", "down")
+    wan = vips[1]
+    lab.ip("y", "addr", "add", wan["cidr"], "dev", wan["dev"])
+
+    def peer_owns_gateway():
+        link = json.loads(lab.ip("y", "-j", "addr", "show", "dev", wan["dev"]).stdout)[
+            0
+        ]
+        return any(
+            row["local"] == "fd42:2::99"
+            and not (row.get("tentative") or row.get("dadfailed"))
+            for row in link["addr_info"]
+        )
+
+    wait(peer_owns_gateway)
+    lab.promote("B", 2)
+
+    def blocked():
+        status = lab.status_of("b")
+        assert status["gate"] == "closed", status
+        return any(
+            "IPv6 DAD failed: fd42:2::99/64" in msg for msg in status["conflicts"]
+        )
+
+    wait(blocked)
+    # 两端固定使用 B 的 MAC，排除邻居缓存仍指向旧主造成的丢包。
+    lab.pin(2)
+    lab.probes(False)
+    assert blocked() and peer_owns_gateway()
+
+
 def shared_addresses_expire_after_takeover(lab):
     address_handover(lab, expire=True)
 

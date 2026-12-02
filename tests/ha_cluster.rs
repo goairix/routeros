@@ -18,6 +18,7 @@ cluster_cases!(
     address_plan_selects_node_and_virtual,
     warm_neighbor_forwarding_after_takeover,
     shared_addresses_follow_fenced_owner,
+    takeover_blocks_on_duplicate_ipv6_gateway,
     shared_addresses_expire_after_takeover,
     withdrawn_vip_cannot_reappear_on_rejoin,
     interface_inventory_is_node_local,
