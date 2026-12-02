@@ -494,3 +494,20 @@ fn ebgp_shell_compares_prefixes_and_preserves_version() {
     assert!(!diff.contains("import"));
     assert_eq!(lab.ok(&["status"])["confirmed_version"], 0);
 }
+
+#[test]
+fn wan_model_invalid_file_does_not_start_transaction() {
+    let lab = Lab::new();
+    let file = lab.dir.join("input.json");
+    fs::write(&file, r#"{"wan":{"format":9,"mode":"balance"}}"#).unwrap();
+    let out = lab.run(&[
+        "commit",
+        "--file",
+        file.to_str().unwrap(),
+        "--confirm-within",
+        "10s",
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("WAN"));
+    assert_eq!(lab.ok(&["status"])["confirmed_version"], 0);
+}

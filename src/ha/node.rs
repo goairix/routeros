@@ -929,6 +929,7 @@ impl<P: Peers> Node<P> {
         let baseline = ConfigImage::decode(&base)?;
         let (config, addresses, want, explicit) = match proposal {
             Proposal::File(config) => {
+                crate::wan::guard(&config, &[&self.name, lock(&self.replica)?.peer()])?;
                 let explicit = config.contains_key("protocols");
                 let addr = if config.contains_key(crate::interfaces::address::KEY) {
                     Some(crate::interfaces::address::Intent::parse(&config)?)

@@ -811,6 +811,11 @@ impl Manager {
     fn handle(&mut self, req: Request) -> Result<Reply> {
         let now = wall_ms()?;
         self.expire(now)?;
+        if let Request::Commit { config, .. } = &req
+            && let Err(e) = crate::wan::guard(config, &["local"])
+        {
+            return Ok(Reply::Err(e.to_string()));
+        }
         let mut explicit_protocols =
             matches!(&req,Request::Commit{config,..} if config.contains_key("protocols"));
         if let Request::Commit { config, .. } = &req
