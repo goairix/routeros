@@ -454,3 +454,23 @@ fn ospf_shell_compares_without_changing_running_version() {
     );
     assert_eq!(lab.ok(&["status"])["confirmed_version"], 0);
 }
+
+#[test]
+fn ebgp_model_file_refusal_preserves_baseline() {
+    let lab = Lab::new();
+    let file = lab.dir.join("bgp.json");
+    fs::write(&file,r#"{"protocols":{"format":1,"nodes":{"local":{"bgp":{"local_as":65010,"router_id":"192.0.2.1","neighbors":[]}}}}}"#).unwrap();
+    let out = lab.run(&[
+        "commit",
+        "--file",
+        file.to_str().unwrap(),
+        "--confirm-within",
+        "5s",
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("BGP"),
+        "{out:?}"
+    );
+    assert_eq!(lab.ok(&["status"])["confirmed_version"], 0);
+}

@@ -767,6 +767,11 @@ impl Manager {
         self.expire(now)?;
         let mut explicit_ospf =
             matches!(&req,Request::Commit{config,..} if config.contains_key("protocols"));
+        if let Request::Commit { config, .. } = &req
+            && let Err(e) = crate::protocols::guard_bgp(config)
+        {
+            return Ok(Reply::Err(e.to_string()));
+        }
         if explicit_ospf
             && let Err(e) = crate::protocols::ospf::recovery::Records::bound(
                 self.state.routes.as_ref().and_then(|r| r.ospf.as_ref()),
