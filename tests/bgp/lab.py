@@ -121,6 +121,16 @@ def exercise(root, stack, product):
                     f"address-family {'ipv6' if n else 'ipv4'} unicast",
                     f"network {p}",
                 )
+        # B 也能实际交付同一业务目的；撤掉企业路径后可独立证明内核选中了 B。
+        for j, host in enumerate(business):
+            b.ip(
+                "addr",
+                "add",
+                host + ("/128" if j else "/32"),
+                "dev",
+                "lo",
+                *(["nodad"] if j else []),
+            )
         for r in (a, b):
             bgp(r, f"dump bgp updates {r.frr/'received.mrt'}")
         run(
@@ -229,6 +239,27 @@ def exercise(root, stack, product):
         c.ip("route", "del", p, "dev", "lan0")
     for p, peer in zip(prefixes, hosts(1, 1)):
         wait(lambda: not learned(a, p, peer), 30)
+    if product:
+        for j, dst in enumerate(business):
+            wait(
+                lambda: json.loads(c.ip("-j", "route", "get", dst).stdout)[0]["dev"]
+                == "wan2",
+                15,
+            )
+            run(
+                "ip",
+                "netns",
+                "exec",
+                c.ns,
+                "ping",
+                "-c",
+                "1",
+                "-W",
+                "2",
+                "-I",
+                hosts(2, 1)[j],
+                dst,
+            )
     for p in prefixes:
         c.ip("route", "add", "blackhole", p, "proto", "static")
     # 等本机 zebra 收到两条丢弃路由，排除未处理路由变更导致的假阳性。
