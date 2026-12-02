@@ -1,5 +1,6 @@
 //! 动态路由配置入口。协议意图可跨节点复制，配置回执和运行状态由对应节点持有。
 pub mod bgp;
+pub mod frr;
 pub mod ospf;
 
 use crate::transaction::Config;
