@@ -148,6 +148,17 @@ def topology(lab, managed=False):
     candidate_probes(lab, managed)
 
 
+def shell(lab, node, lines, check=True):
+    return subprocess.run(
+        [CLI, "--state-dir", str(lab.root / node), "shell"],
+        input=lines,
+        text=True,
+        capture_output=True,
+        timeout=15,
+        check=check,
+    )
+
+
 def shared_addresses_follow_fenced_owner(lab):
     address_handover(lab, expire=False)
 
@@ -157,10 +168,33 @@ def shared_addresses_expire_after_takeover(lab):
 
 
 def address_handover(lab, expire):
-    node_addr = lambda host: {"dev": "eth1", "cidr": f"10.31.1.{host}/24"}
+    def node_addr(host):
+        return {"dev": "eth1", "cidr": f"10.31.1.{host}/24"}
+
     vips = ["10.31.1.99", "fd42:1::99"]
-    config = {"interface_addresses": {"format": 1, "nodes": {"A": [node_addr(11)], "B": [node_addr(12)]}, "virtual": []}}
-    base = lab.commit(config, "node-addresses")
+    config = {
+        "interface_addresses": {
+            "format": 1,
+            "nodes": {"A": [node_addr(11)], "B": [node_addr(12)]},
+            "virtual": [],
+        }
+    }
+    if expire:
+        base = lab.commit(config, "node-addresses")
+    else:
+        commands = [
+            f"set nodes {n} interfaces eth1 address {rows[0]['cidr']}"
+            for n, rows in config["interface_addresses"]["nodes"].items()
+        ]
+        output = shell(
+            lab,
+            "a",
+            "\n".join(
+                ["configure", *commands, "compare", "commit --confirm-within 30s"]
+            ),
+        )
+        assert all("+ " + cmd in output.stdout for cmd in commands)
+        base = lab.status_of("a")["pending_id"]
     lab.confirm(base)
 
     def addresses(n):
@@ -170,29 +204,61 @@ def address_handover(lab, expire):
     def probe(n):
         for fam, vip in zip(["-4", "-6"], vips):
             lab.ip("x", fam, "neigh", "flush", "to", vip, "dev", "eth1")
-            run("ip", "netns", "exec", lab.names["x"], "ping", fam, "-c", "1", "-W", "2", vip)
-            neigh = json.loads(lab.ip("x", "-j", fam, "neigh", "show", "to", vip).stdout)
+            run(
+                "ip",
+                "netns",
+                "exec",
+                lab.names["x"],
+                "ping",
+                fam,
+                "-c",
+                "1",
+                "-W",
+                "2",
+                vip,
+            )
+            neigh = json.loads(
+                lab.ip("x", "-j", fam, "neigh", "show", "to", vip).stdout
+            )
             assert len(neigh) == 1 and neigh[0]["lladdr"] == lab.mac(1, n), neigh
 
     assert "10.31.1.11" in addresses("a") and "10.31.1.12" in addresses("b")
-    config["interface_addresses"]["virtual"] = [{"dev":"eth1","cidr":vips[0]+"/24"},{"dev":"eth1","cidr":vips[1]+"/64"}]
+    config["interface_addresses"]["virtual"] = [
+        {"dev": "eth1", "cidr": vips[0] + "/24"},
+        {"dev": "eth1", "cidr": vips[1] + "/64"},
+    ]
     # 对端任一待接管的 VIP 已被占用，整次提交就应在激活前被拒绝。
-    lab.ip("b", "addr", "add", vips[0]+"/24", "dev", "eth1")
+    lab.ip("b", "addr", "add", vips[0] + "/24", "dev", "eth1")
     lab.commit(config, "occupied-vip", ok=False)
     assert vips[0] not in addresses("a")
-    lab.ip("b", "addr", "del", vips[0]+"/24", "dev", "eth1")
-    version = lab.commit(config, "shared-vips", seconds=12 if expire else 45)
+    lab.ip("b", "addr", "del", vips[0] + "/24", "dev", "eth1")
+    if expire:
+        version = lab.commit(config, "shared-vips", seconds=12)
+    else:
+        commands = [
+            f"set ha virtual-address {entry['cidr']} dev eth1"
+            for entry in config["interface_addresses"]["virtual"]
+        ]
+        output = shell(
+            lab,
+            "a",
+            "\n".join(
+                ["configure", *commands, "compare", "commit --confirm-within 45s"]
+            ),
+        )
+        assert all("+ " + cmd in output.stdout for cmd in commands)
+        version = lab.status_of("a")["pending_id"]
     deadline = lab.status_of("a")["deadline_ms"]
     probe(1)
     assert not set(vips) & addresses("b")
     lab.stop(lab.nodes["a"])
     lab.promote("B", 2)
-    await_state(lab,"b",version)
+    await_state(lab, "b", version)
     assert lab.status_of("b")["deadline_ms"] == deadline
     probe(2)
     assert lab.cli("ha", "rejoin", "--node", "A", check=False).returncode
     if expire:
-        await_state(lab,"b",base)
+        await_state(lab, "b", base)
         assert not set(vips) & addresses("b")
     else:
         lab.call("b", "confirm", str(version))
@@ -222,7 +288,9 @@ def withdrawn_vip_cannot_reappear_on_rejoin(lab):
     lab.cli("ha", "rejoin", "--node", "A")
     await_state(lab, "b", base)
     for n in "ab":
-        info = json.loads(lab.ip(n,"-j","addr","show","dev","eth1").stdout)[0]["addr_info"]
+        info = json.loads(lab.ip(n, "-j", "addr", "show", "dev", "eth1").stdout)[0][
+            "addr_info"
+        ]
         assert any(a["local"] == "fd42:1::98" for a in info) == (n == "b")
 
 
@@ -256,19 +324,9 @@ def interface_inventory_is_node_local(lab):
 
 
 def interactive_commit_and_confirm_after_takeover(lab):
-    def shell(node, lines, check=True):
-        return subprocess.run(
-            [CLI, "--state-dir", str(lab.root / node), "shell"],
-            input=lines,
-            text=True,
-            capture_output=True,
-            timeout=15,
-            check=check,
-        )
-
     # 备机可以查询角色，但只有持有任期的主机才能签发草稿。
-    assert json.loads(shell("b", "show ha\n").stdout)["node"] == "B"
-    assert shell("b", "configure\n", check=False).returncode != 0
+    assert json.loads(shell(lab, "b", "show ha\n").stdout)["node"] == "B"
+    assert shell(lab, "b", "configure\n", check=False).returncode != 0
     commands = [
         "set routing static {destination} metric {metric} via {via} dev {dev}".format(
             **r
@@ -276,6 +334,7 @@ def interactive_commit_and_confirm_after_takeover(lab):
         for r in (V4, V6)
     ]
     client = shell(
+        lab,
         "a",
         "\n".join(["configure", *commands, "compare", "commit --confirm-within 30s"]),
     )
@@ -288,9 +347,11 @@ def interactive_commit_and_confirm_after_takeover(lab):
     lab.stop(lab.nodes["a"])
     promote_b(lab, request)
     await_state(lab, "b", 42)
-    before = json.loads(shell("b", f"show transaction --request-id {request}\n").stdout)
+    before = json.loads(
+        shell(lab, "b", f"show transaction --request-id {request}\n").stdout
+    )
     assert before["deadline_ms"] == first["ticket"]["deadline_ms"]
-    confirmed = json.loads(shell("b", "confirm 42\n").stdout)
+    confirmed = json.loads(shell(lab, "b", "confirm 42\n").stdout)
     assert confirmed["confirmed_version"] == 42 and confirmed["pending_id"] is None
     candidate_probes(lab, True)
 

@@ -906,3 +906,40 @@ fn address_confirm_verifies_connected_route() {
     );
     assert_eq!(lab.cli(&["status"])["confirmed_version"], 0);
 }
+
+#[test]
+#[ignore = "requires private Linux network namespaces"]
+fn address_process_restart_undoes_interrupted_dad() {
+    if !isolated("address_process_restart_undoes_interrupted_dad") {
+        return;
+    }
+    use std::process::Stdio;
+    let mut lab = Lab::new();
+    // 对端保持 DOWN，让地址一直处于 tentative，直到收到回执后杀掉服务。
+    ip(&[
+        "link", "add", "dad0", "type", "veth", "peer", "name", "dad1",
+    ]);
+    ip(&["link", "set", "dad0", "up"]);
+    let cfg = json!({"interface_addresses":{"format":1,"nodes":{"local":[{"dev":"dad0","cidr":"2001:db8:e::1/64"}]},"virtual":[]}});
+    let mut client = lab
+        .commit_cmd(cfg, "20s")
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    lab.wait(|| {
+        fs::read(lab.dir.join("state.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .is_some_and(|s| s["routes"]["addresses"]["journal"]["changes"][0]["step"] == "Applied")
+    });
+    assert!(ip(&["addr", "show", "dev", "dad0"]).contains("tentative"));
+    lab.stop();
+    assert!(!client.wait().unwrap().success());
+    lab.start();
+    let status = lab.cli(&["status"]);
+    assert!(
+        status["pending_id"].is_null() && status["confirmed_version"] == 0,
+        "{status}"
+    );
+    assert!(!ip(&["addr", "show", "dev", "dad0"]).contains("2001:db8:e::1"));
+}
