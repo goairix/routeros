@@ -164,3 +164,5 @@ mod tests {
 }
 
 pub mod frr;
+
+pub mod recovery;
