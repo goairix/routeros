@@ -34,15 +34,18 @@ routeros/
 │   │   ├── replica.rs               # 节点暂存与持久化回执
 │   │   ├── wire.rs                  # 节点间消息与配置传输
 │   │   ├── gate.rs                  # Linux 双栈转发门禁与候选许可到期
+│   │   ├── gate/bgp.rs              # 受管 TCP/179 双向隔离与限时许可回读
 │   │   ├── gate/fence.rs            # 仲裁侧业务端口隔离、身份核对与重接
 │   │   ├── node.rs                  # 提交、确认、超时回滚与请求状态查询
 │   │   └── node/
 │   │       ├── runtime.rs           # 绑定节点命名空间、门禁和复制通道
 │   │       ├── routes.rs            # 双端预检、本机逐键应用、回读与恢复
+│   │       ├── bgp.rs               # 主备发布顺序、连接复位与任期核验
 │   │       ├── protocols.rs         # 按本机任期推进 FRR 写入、回读与回滚
 │   │       └── tests.rs             # 协调器故障与重试测试
 │   ├── cli/
 │   │   ├── mod.rs                   # VyOS 风格交互、会话私有草稿与差异展示
+│   │   ├── bgp.rs                   # 邻居、收发清单的配置树与差异
 │   │   ├── ospf.rs                  # 按节点编辑协议实例并生成草稿差异
 │   │   └── completion.rs            # 当前模式的命令语法、Tab 候选与上下文帮助
 │   ├── interfaces/
@@ -51,6 +54,11 @@ routeros/
 │   │   └── recovery.rs              # 本机地址回执、DAD、依赖检查与逐项补偿
 │   ├── protocols/
 │   │   ├── mod.rs                   # 动态协议入口
+│   │   ├── frr.rs                   # 绑定节点和网络命名空间的有界 VTY 会话
+│   │   ├── bgp/
+│   │   │   ├── mod.rs               # 本地 AS、邻居和精确前缀清单
+│   │   │   ├── frr.rs               # FRR 策略编译、现场投影和邻居查询
+│   │   │   └── recovery.rs          # 逐项写入意图、回读和幂等恢复
 │   │   └── ospf/
 │   │       ├── mod.rs               # 按节点及地址族校验、合并协议配置
 │   │       ├── frr.rs               # 绑定本机 FRR、读回运行配置、逐项写入
@@ -60,6 +68,9 @@ routeros/
 │   └── nat/                         # [建议] IPv4 地址转换
 ├── tests/
 │   ├── config_cli.rs                # 单机 CLI 与配置事务集成测试
+│   ├── linux_ebgp.rs                # 双栈来源、事务与真实业务验收入口
+│   ├── bgp/{lab,updates}.py         # 两家运营商、业务主机和 MRT 更新记录
+│   ├── ha/ebgp_lab.py               # 主备发布权、暂停跨期限与重新接线
 │   ├── linux_ospf.rs                # 真实 FRR 单机事务、协议故障与双向双栈转发
 │   ├── ospf/lab.py                  # 独立实例、业务端和故障注入
 │   ├── ha/ospf_lab.py               # 备机学习、独立转发门禁和换任后协议回滚
@@ -92,7 +103,7 @@ flowchart TB
     disk["A 的快照、配置版本、内核操作日志"]
     peer["节点 B · routeros serve 和 B 的本机日志"]
     auth["独立仲裁器 · 任期、版本决定、原截止时间"]
-    proto["FRRouting · ospfd、ospf6d、zebra"]
+    proto["FRRouting · ospfd、ospf6d、bgpd、zebra"]
     kernel["Linux · 路由表、策略规则、Netfilter、conntrack"]
     lan["LAN 业务包"]
     wan["WAN 业务包"]
@@ -120,7 +131,7 @@ flowchart TB
 | 静态路由 `src/routes/{mod,linux,recovery}.rs` | 已实现双栈单下一跳静态路由。模型按目的前缀和 metric 等字段校验，Linux 适配器读取各表、写入主表，恢复模块逐项核对和回滚。人工、内核、DHCP、RA 和动态协议安装的路由保留原管理权。[模型](../src/routes/mod.rs) · [Linux 适配](../src/routes/linux.rs) · [恢复](../src/routes/recovery.rs) |
 | 双机 `src/ha/` | **部分实现**。仲裁器串行记录任期与配置决定，节点持久暂存并通过本机 Unix socket 复制正文。CLI 支持无主引导和仲裁状态查询。在专属 Linux 命名空间可显式换任和重接备机，旧主由外侧端口隔离。内核负责执行候选许可的到期时间。节点协调器接入双栈静态路由提交、确认和回滚。主备分别预检同名出口，在各自的内核中建立和回读受管条目。换任沿用原确认期限，冲突时保留外部条目并逐键报告。接口和故障时序见[配置复制规格](superpowers/specs/2026-12-01-ha-config-replication-design.md)。 |
 | 接口 `src/interfaces/` | 已实现节点静态地址与共享 VIP。提交、版本确认和超时回滚与路由共用一次事务。节点回执记录本机接口身份，复制正文仅携带地址意图。重接前，仲裁器核对备机实况及其恢复日志。逻辑出口管理留待后续。[地址规格](superpowers/specs/2026-12-02-interface-addresses-design.md) · [地址恢复实现](../src/interfaces/recovery.rs) |
-| 动态路由 `src/protocols/` | 已实现默认表、骨干区域的 OSPFv2 和 OSPFv3。Rust 保存配置版本和本机写入回执，FRR 建立邻接并由 zebra 安装动态路由。两端可独立学习路由，节点协调器控制业务转发。带前缀策略的双栈 eBGP 排在下一阶段。[协议设计](superpowers/specs/2026-12-02-dual-stack-ospf-design.md) |
+| 动态路由 `src/protocols/` | 已实现默认表、骨干区域的 OSPFv2 和 OSPFv3。Rust 保存配置版本和本机写入回执，FRR 建立邻接并由 zebra 安装动态路由。两端可独立学习路由，节点协调器控制业务转发。双栈 eBGP 按邻居限制收发，主机的发布许可与转发门禁共用内核期限。[协议设计](superpowers/specs/2026-12-02-dual-stack-ospf-design.md) |
 | 多线路 `src/wan/` | **建议**。以“线路 × IPv4/IPv6”为单位探测多个目标，按健康结果执行主备或按连接分担。前台配置定义策略，后台探测更新运行状态，执行器调整新连接可用出口。已有连接保留原出口和映射。物理线路已断时，其上已有连接可能中断。 |
 | 网关策略 `src/firewall/`、`src/nat/` | **建议**。分别编译双栈访问控制和 IPv4 NAT，在 Linux 的受管规则对象上执行并回读。与多 WAN 约定连接标记与出口归属。VIP 接管和会话同步可复用实验中的 Keepalived、conntrackd，产品级授权、同步降级告警和回切由 HA 管理。 |
 
@@ -138,7 +149,7 @@ Rust 管理进程承接配置与状态事件，数据包走内核。万兆指标
 | 接入现有 Rust 协议栈 Holo | Holo 提供 OSPF 实现、YANG 模型及 gRPC、gNMI 管理接口。采用它需要对接两边的配置事务，并重新验证协议互通、路由撤回和进程恢复。当前项目缺少相同拓扑下的 Holo 实测。[Holo 项目说明](https://github.com/holo-routing/holo) |
 | 从零实现协议 | 团队同时承担邻居状态机、链路状态数据库、最短路径计算，以及与其他厂商设备互通的长期维护。首批工作将从配置接入扩展到协议实现，商用验收范围最大。 |
 
-首个本地验收使用两台逻辑路由器、一个骨干区域（area 0）和一对双栈邻居。管理员通过现有 CLI 限时提交，须能查到两种邻接均为 Full、Linux 已安装对端通告的两个业务前缀，并从业务端实际转发。超时回滚后须恢复上一个协议配置，核对本次引入的动态路由已撤回，原有静态路由仍可用。双栈 eBGP 的默认路由及指定前缀策略作为下一批交付。首批功能验收记录收敛过程，1 秒接管留待后续专项验证。
+首个本地验收使用两台逻辑路由器、一个骨干区域（area 0）和一对双栈邻居。管理员通过现有 CLI 限时提交，须能查到两种邻接均为 Full、Linux 已安装对端通告的两个业务前缀，并从业务端实际转发。超时回滚后须恢复上一个协议配置，核对本次引入的动态路由已撤回，原有静态路由仍可用。双栈 eBGP 在相同 FRR 版本下增加了两个独立运营商，验证默认路由与指定前缀、旧路径撤回和跨任期回滚。功能验收分别记录本机隔离、运营商撤路和业务恢复。1 秒接管留待专项验证。[eBGP 验收记录](superpowers/plans/2026-12-02-dual-stack-ebgp-implementation.md#实施与验收记录)
 
 ## 同一次静态路由变更怎么走
 

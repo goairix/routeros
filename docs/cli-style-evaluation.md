@@ -110,3 +110,5 @@ commit --confirm-within 30s
 ```
 
 使用 `delete protocols bgp neighbor 192.0.2.2 export 198.51.100.0/24` 撤销单条许可。操作模式的 `show protocols bgp neighbor 192.0.2.2` 读取会话、接受和已通告的路由，可追加同地址族的目的地址查询内核下一跳。脚本入口为 `protocols show bgp neighbor ADDRESS [DESTINATION]`。
+
+双机配置使用 `set nodes A protocols bgp …` 和 `set nodes B protocols bgp …`。查询在被连接节点执行，返回 `role`、本机版本和 `publish_permitted`。可分别登录主备核对同一运营商邻居的 `accepted` 与 `advertised`。在 FRR 8.4.4 的默认实例中，邻居地址必须唯一。IPv6 链路本地邻居还须填写 `neighbor fe80::2 interface wan0`。
