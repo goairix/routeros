@@ -18,6 +18,7 @@ pub mod bootstrap;
 pub mod node;
 
 use crate::{
+    protocols::ospf::{self, Nodes, recovery::Instances},
     routes::{Route, normalize_routes},
     transaction::Config,
 };
@@ -34,6 +35,9 @@ pub struct ConfigImage {
     pub managed: Vec<Route>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addresses: Option<crate::interfaces::address::Intent>,
+    /// 经过校验的逐节点协议目标；FRR 绑定和写入回执只能由各节点自行建立。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocols: Option<Nodes>,
 }
 
 impl ConfigImage {
@@ -45,7 +49,15 @@ impl ConfigImage {
     pub fn encode_with_addresses(
         config: &Config,
         managed: &[Route],
+        addresses: Option<crate::interfaces::address::Intent>,
+    ) -> Result<Vec<u8>> {
+        Self::encode_full(config, managed, addresses, None)
+    }
+    pub fn encode_full(
+        config: &Config,
+        managed: &[Route],
         mut addresses: Option<crate::interfaces::address::Intent>,
+        protocols: Option<Nodes>,
     ) -> Result<Vec<u8>> {
         if let Some(a) = &mut addresses {
             a.canonicalize();
@@ -54,13 +66,56 @@ impl ConfigImage {
         normalize_routes(&mut managed)?;
         managed.sort_by(|a, b| a.key().cmp(&b.key()));
         Ok(serde_json::to_vec(&Self {
-            format: if addresses.is_some() { 2 } else { 1 },
+            format: if protocols.is_some() {
+                3
+            } else if addresses.is_some() {
+                2
+            } else {
+                1
+            },
+            protocols,
             addresses,
             config: config.clone(),
             managed,
         })?)
     }
 
+    fn local_protocols(&self, node: &str) -> Instances {
+        self.protocols
+            .as_ref()
+            .and_then(|p| p.get(node))
+            .cloned()
+            .unwrap_or_default()
+    }
+    /// 从显式编辑和已核实的基线计算新目标，防止旧快照中的任意 JSON 获得管理权。
+    fn resolve_protocols(
+        &self,
+        config: &Config,
+        explicit: bool,
+        members: &[&str],
+    ) -> Result<Option<Nodes>> {
+        if !explicit {
+            return Ok(self.protocols.clone());
+        }
+        Ok(Some(ospf::desired(
+            config,
+            &self.protocols.clone().unwrap_or_default(),
+            members,
+        )?))
+    }
+    fn validate_members(&self, node: &str, peer: &str) -> Result<()> {
+        if let Some(a) = &self.addresses {
+            a.validate(node, Some(peer))?;
+        }
+        if let Some(p) = &self.protocols {
+            let config =
+                serde_json::from_value(serde_json::json!({"protocols":{"format":1,"nodes":p}}))?;
+            if ospf::desired(&config, &Nodes::new(), &[node, peer])? != *p {
+                return Err(Error::other("non-canonical OSPF image"));
+            }
+        }
+        Ok(())
+    }
     /// 当前节点只应用自己的普通地址，持有业务任期时再加入共享地址。
     pub(super) fn local_addresses(
         &self,
@@ -80,7 +135,15 @@ impl ConfigImage {
     /// 接收端在校验原始字节摘要后解析，拒绝未知格式及非规范受管集合。
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let image: Self = serde_json::from_slice(bytes)?;
-        if image.format != if image.addresses.is_some() { 2 } else { 1 } {
+        if image.format
+            != if image.protocols.is_some() {
+                3
+            } else if image.addresses.is_some() {
+                2
+            } else {
+                1
+            }
+        {
             return Err(Error::other("unsupported config image format"));
         }
         let mut normalized = image.managed.clone();
@@ -109,6 +172,25 @@ mod tests {
     };
     use std::{fs, io::ErrorKind};
 
+    #[test]
+    fn image_ospf_keeps_legacy_bytes_and_node_identity() {
+        let config: Config = serde_json::from_str(r#"{"protocols":{"unknown":42}}"#).unwrap();
+        let old = ConfigImage::encode(&config, &[]).unwrap();
+        assert!(ConfigImage::decode(&old).unwrap().protocols.is_none());
+        let nodes = serde_json::from_value(
+            serde_json::json!({"A":{"ospf":{"router_id":"192.0.2.1","interfaces":[]}}}),
+        )
+        .unwrap();
+        let bytes = ConfigImage::encode_full(&config, &[], None, Some(nodes)).unwrap();
+        let image = ConfigImage::decode(&bytes).unwrap();
+        assert_eq!(image.local_protocols("A").len(), 1);
+        assert!(image.local_protocols("B").is_empty());
+        assert!(image.validate_members("B", "C").is_err());
+        assert_eq!(
+            old,
+            ConfigImage::encode_full(&config, &[], None, None).unwrap()
+        );
+    }
     #[test]
     fn image_identity() {
         let config: Config = serde_json::from_str(

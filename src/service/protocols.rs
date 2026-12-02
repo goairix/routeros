@@ -11,6 +11,7 @@ pub(super) fn prepare(
     config: &mut Config,
     version: u64,
     explicit: bool,
+    addresses: &[crate::interfaces::address::Address],
 ) -> Result<()> {
     if !explicit && r.ospf.is_none() {
         return Ok(());
@@ -23,6 +24,12 @@ pub(super) fn prepare(
         base
     };
     let want = nodes.remove("local").unwrap_or_default();
+    let previous = r
+        .addresses
+        .iter()
+        .flat_map(|a| a.owned.iter().map(|i| i.address.clone()))
+        .collect::<Vec<_>>();
+    recovery::ready_after(&want, addresses, &previous)?;
     p.prepare(version, want.clone())?;
     let normalized = serde_json::json!({"format":1,"nodes":{"local":want}});
     config.insert(
@@ -79,6 +86,9 @@ impl Manager {
             return Ok(Ok(()));
         };
         if !undo && let Err(e) = recovery::ready(&j.desired) {
+            return Ok(Err(e));
+        }
+        if let Err(e) = recovery::Records::bound(Some(p)) {
             return Ok(Err(e));
         }
         let binding = p.binding.clone();

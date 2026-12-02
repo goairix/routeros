@@ -9,7 +9,6 @@ import sys
 import tempfile
 import time
 
-CASE, CLI = sys.argv[1:]
 if os.stat("/proc/self/ns/net").st_ino == os.stat("/proc/1/ns/net").st_ino:
     raise RuntimeError("isolated network namespace required")
 
@@ -38,12 +37,13 @@ def stop(child):
 class Router:
     """每台路由器显式绑定自己的 FRR 守护进程目录。"""
 
-    def __init__(self, root, name, stack):
+    def __init__(self, root, name, stack, namespace=None):
         self.root = root / name
         self.root.mkdir()
-        self.ns = f"ospf{os.getpid()}{name}"
-        run("ip", "netns", "add", self.ns)
-        stack.callback(run, "ip", "netns", "del", self.ns)
+        self.ns = namespace or f"ospf{os.getpid()}{name}"
+        if namespace is None:
+            run("ip", "netns", "add", self.ns)
+            stack.callback(run, "ip", "netns", "del", self.ns)
         self.ip("link", "set", "lo", "up")
         self.stack = stack
         self.processes = {}
@@ -332,6 +332,7 @@ def forwarding(root, stack):
 
 
 if __name__ == "__main__":
+    CASE, CLI = sys.argv[1:]
     with contextlib.ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ros-")))
         root.chmod(0o755)

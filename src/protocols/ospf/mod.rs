@@ -114,15 +114,6 @@ pub fn desired(config: &Config, owned: &Nodes, members: &[&str]) -> Result<Nodes
     Ok(result)
 }
 
-/// 未绑定执行器时，显式请求不能以普通不透明 JSON 成功提交。
-pub(crate) fn unavailable(config: &Config, members: &[&str]) -> Result<()> {
-    if config.contains_key("protocols") {
-        desired(config, &Nodes::new(), members)?;
-        return Err(Error::other("OSPF backend not enabled"));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

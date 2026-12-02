@@ -113,14 +113,7 @@ fn listen_peer(endpoint: Endpoint, arb: PathBuf, namespace: String, replica: Sha
                     endpoint.receive(&mut stream, &t, |ticket, base, candidate| {
                         let baseline = ConfigImage::decode(base)?;
                         let candidate_image = ConfigImage::decode(candidate)?;
-                        if candidate_image.config.get("protocols").map(|v| v.get())
-                            != baseline.config.get("protocols").map(|v| v.get())
-                        {
-                            crate::protocols::ospf::unavailable(
-                                &candidate_image.config,
-                                &[&endpoint.node, &endpoint.peer],
-                            )?;
-                        }
+                        candidate_image.validate_members(&endpoint.node, &endpoint.peer)?;
                         let gate = local_gate(&namespace)?;
                         if registered(&arb)? != *ticket {
                             return Err(err("replication registration changed"));
@@ -146,6 +139,7 @@ fn listen_peer(endpoint: Endpoint, arb: PathBuf, namespace: String, replica: Sha
                             .routes
                             .as_ref()
                             .ok_or_else(|| err("missing local ownership journal"))?;
+                        protocols::preflight(r, &baseline, &candidate_image, &endpoint.node)?;
                         routes::verify_addresses(
                             r,
                             ticket.base.version,
@@ -242,10 +236,27 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
                     node.log.routes.clone().map(Box::new),
                 ));
             }
+            if let Request::OspfShow {
+                family,
+                destination,
+            } = r
+            {
+                return Ok(Reply::OspfView(
+                    family,
+                    destination,
+                    node.log
+                        .routes
+                        .as_ref()
+                        .and_then(|r| r.ospf.clone())
+                        .map(Box::new),
+                    node.log.applied.map_or(0, |id| id.version),
+                ));
+            }
             match r {
                 Request::Status => node.status(None),
-                Request::EditRoutes => node.edit_routes(false),
-                Request::EditConfig | Request::EditAll => node.edit_routes(true),
+                Request::EditRoutes => node.edit_routes(false, false),
+                Request::EditConfig => node.edit_routes(true, false),
+                Request::EditAll => node.edit_routes(true, true),
                 Request::CommitRoutes {
                     draft,
                     seconds,

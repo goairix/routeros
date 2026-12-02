@@ -198,12 +198,14 @@ pub(super) fn converge(
     r: &mut Records,
     version: u64,
     want: &[Route],
-    addresses: &[Address],
+    local: (&[Address], &crate::protocols::ospf::recovery::Instances),
     pending: bool,
     mut save: impl FnMut(&Records) -> Result<()>,
     mut permit: impl FnMut() -> Result<()>,
 ) -> Result<()> {
+    let (addresses, protocols) = local;
     if r.addresses.is_none() && addresses.is_empty() {
+        super::protocols::converge(r, version, protocols, pending, &mut save, &mut permit)?;
         return converge_routes(r, version, want, pending, save, permit);
     }
     context(r)?;
@@ -236,6 +238,14 @@ pub(super) fn converge(
                 save(r)?
             }
         }
+        if r.ospf
+            .as_ref()
+            .and_then(|p| p.journal.as_ref())
+            .is_some_and(|j| j.version != version)
+        {
+            let baseline = r.ospf.as_ref().unwrap().owned.clone();
+            super::protocols::converge(r, version, &baseline, false, &mut save, &mut permit)?;
+        }
         let withdrawn = address_stage(r, true, true, &mut save, &mut permit)?;
         restored?;
         withdrawn?;
@@ -261,6 +271,7 @@ pub(super) fn converge(
     }
     address_stage(r, true, false, &mut save, &mut permit)??;
     converge_routes(r, version, want, pending, &mut save, &mut permit)?;
+    super::protocols::converge(r, version, protocols, pending, &mut save, &mut permit)?;
     address_stage(r, false, false, &mut save, &mut permit)??;
     verify_addresses(r, version, addresses)?;
     if !pending

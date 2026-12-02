@@ -22,6 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod protocols;
 mod routes;
 mod runtime;
 pub(crate) use runtime::serve;
@@ -275,6 +276,7 @@ impl<P: Peers> Node<P> {
         if let Some(r) = &self.log.routes {
             let replica = lock(&self.replica)?;
             let image = ConfigImage::decode(replica.image(id)?)?;
+            protocols::verify(r, id.version, &image.local_protocols(&self.name))?;
             routes::verify(r, id.version, &image.managed)?;
             let primary = self
                 .current
@@ -300,13 +302,16 @@ impl<P: Peers> Node<P> {
         let image = ConfigImage::decode(lock(&self.replica)?.image(id)?)?;
         let primary = d.role.owner.as_ref() == Some(&self.name);
         let local_addresses = image.local_addresses(&self.name, primary);
+        let local_protocols = image.local_protocols(&self.name);
         let pending = primary && !offline && Self::pending(d).is_some();
         if self.log.applied == Some(id)
             && self.log.applying.is_none()
             && self.log.routes.as_ref().is_none_or(|r| {
                 (pending
                     || r.journal.is_none()
+                        && r.ospf.as_ref().is_none_or(|p| p.journal.is_none())
                         && r.addresses.as_ref().is_none_or(|a| a.journal.is_none()))
+                    && protocols::verify(r, id.version, &local_protocols).is_ok()
                     && routes::verify_addresses(r, id.version, &local_addresses).is_ok()
                     && routes::verify(r, id.version, &image.managed).is_ok()
             })
@@ -321,10 +326,15 @@ impl<P: Peers> Node<P> {
             // 上一版在仲裁已确认、本机尚未转正时，先接受它的写入回执再应用新候选。
             let previous = if pending
                 && (records
-                    .addresses
+                    .ospf
                     .as_ref()
-                    .and_then(|a| a.journal.as_ref())
+                    .and_then(|p| p.journal.as_ref())
                     .is_some_and(|j| j.version == d.confirmed.version)
+                    || records
+                        .addresses
+                        .as_ref()
+                        .and_then(|a| a.journal.as_ref())
+                        .is_some_and(|j| j.version == d.confirmed.version)
                     || records
                         .journal
                         .as_ref()
@@ -382,7 +392,10 @@ impl<P: Peers> Node<P> {
                     &mut records,
                     d.confirmed.version,
                     &base.managed,
-                    &base.local_addresses(&self.name, primary),
+                    (
+                        &base.local_addresses(&self.name, primary),
+                        &base.local_protocols(&self.name),
+                    ),
                     false,
                     &mut save,
                     &mut permit,
@@ -392,12 +405,15 @@ impl<P: Peers> Node<P> {
                 &mut records,
                 id.version,
                 &image.managed,
-                &local_addresses,
+                (&local_addresses, &local_protocols),
                 pending,
                 save,
                 permit,
             )?;
-        } else if !image.managed.is_empty() || !local_addresses.is_empty() {
+        } else if !image.managed.is_empty()
+            || !local_addresses.is_empty()
+            || !local_protocols.is_empty()
+        {
             return Err(err("missing local route ownership journal"));
         }
         // 全量回读失败时保留 applying，不能把部分结果写入历史成功记录。
@@ -544,7 +560,9 @@ impl<P: Peers> Node<P> {
                 || self.log.applying.is_some()
                 || self.readback(d.confirmed).is_err()
                 || self.log.routes.as_ref().is_some_and(|r| {
-                    r.journal.is_some() || r.addresses.as_ref().is_some_and(|a| a.journal.is_some())
+                    r.journal.is_some()
+                        || r.ospf.as_ref().is_some_and(|p| p.journal.is_some())
+                        || r.addresses.as_ref().is_some_and(|a| a.journal.is_some())
                 })
             {
                 let gate = self.io.standby_gate()?;
@@ -657,6 +675,7 @@ impl<P: Peers> Node<P> {
             "gate":if self.open.is_some_and(|(_,_,e)|e.is_none_or(|e|Instant::now()<e)){"open"}else{"closed"},
             "route_phase":self.log.routes.as_ref().and_then(|r|r.journal.as_ref()).map(|j|j.phase),
             "route_conflicts":issues,
+            "ospf_state":self.log.routes.as_ref().and_then(|r|r.ospf.as_ref()),
             "address_state":self.log.routes.as_ref().and_then(|r|r.addresses.as_ref()),
             "conflicts":self.fault.as_ref().or(self.last_error.as_ref()).into_iter().collect::<Vec<_>>(),"unresolved_request":self.log.intent.as_ref().map(|op|&op.id)})
     }
@@ -727,7 +746,7 @@ impl<P: Peers> Node<P> {
         }
         Ok(self.request_view(id, record, "recorded"))
     }
-    fn edit_routes(&mut self, addresses: bool) -> Result<Value> {
+    fn edit_routes(&mut self, addresses: bool, protocols: bool) -> Result<Value> {
         let d = self.sample()?;
         self.owner(&d)?;
         let image = ConfigImage::decode(lock(&self.replica)?.image(d.confirmed)?)?;
@@ -736,7 +755,8 @@ impl<P: Peers> Node<P> {
                 version: d.confirmed.version,
                 role: Some(d.role),
             },
-            protocols: None,
+            protocols: protocols
+                .then(|| json!({"format":1,"nodes": image.protocols.unwrap_or_default()})),
             routes: image.managed,
             addresses: addresses.then(|| image.addresses.unwrap_or_default()),
         })?)
@@ -779,10 +799,17 @@ impl<P: Peers> Node<P> {
                         err("original edit baseline unavailable; query request status")
                     })?;
                     let baseline = ConfigImage::decode(base)?;
-                    let addr = draft.addresses.clone().or(baseline.addresses);
-                    let (config, managed) = draft.merge(baseline.config, &baseline.managed)?;
-                    if digest(&ConfigImage::encode_with_addresses(
-                        &config, &managed, addr,
+                    let explicit = draft.protocols.is_some();
+                    let addr = draft.addresses.clone().or(baseline.addresses.clone());
+                    let (config, managed) =
+                        draft.merge(baseline.config.clone(), &baseline.managed)?;
+                    let protocols = baseline.resolve_protocols(
+                        &config,
+                        explicit,
+                        &[&self.name, replica.peer()],
+                    )?;
+                    if digest(&ConfigImage::encode_full(
+                        &config, &managed, addr, protocols,
                     )?) != r.ticket.candidate.digest
                     {
                         return Err(err("request parameters differ"));
@@ -817,28 +844,23 @@ impl<P: Peers> Node<P> {
         }
         let base = lock(&self.replica)?.image(d.confirmed)?.to_vec();
         let baseline = ConfigImage::decode(&base)?;
-        let (config, addresses, want) = match proposal {
+        let (config, addresses, want, explicit) = match proposal {
             Proposal::File(config) => {
-                crate::protocols::ospf::unavailable(
-                    &config,
-                    &[&self.name, lock(&self.replica)?.peer()],
-                )?;
+                let explicit = config.contains_key("protocols");
                 let addr = if config.contains_key(crate::interfaces::address::KEY) {
                     Some(crate::interfaces::address::Intent::parse(&config)?)
                 } else {
                     baseline.addresses.clone()
                 };
                 let want = desired(&config, &baseline.managed)?;
-                (config, addr, want)
+                (config, addr, want, explicit)
             }
             Proposal::Routes(draft) => {
-                if draft.protocols.is_some() {
-                    return Err(err("OSPF HA backend not enabled"));
-                }
+                let explicit = draft.protocols.is_some();
                 draft.base.check(d.confirmed.version, Some(&d.role))?;
                 let addr = draft.addresses.clone().or(baseline.addresses.clone());
                 let (config, want) = draft.merge(baseline.config.clone(), &baseline.managed)?;
-                (config, addr, want)
+                (config, addr, want, explicit)
             }
         };
         if let Some(r) = &self.log.routes {
@@ -847,18 +869,21 @@ impl<P: Peers> Node<P> {
         if let Some(a) = &addresses {
             a.validate(&self.name, Some(lock(&self.replica)?.peer()))?;
         }
-        let bytes = ConfigImage::encode_with_addresses(&config, &want, addresses)?;
+        let protocols = baseline.resolve_protocols(
+            &config,
+            explicit,
+            &[&self.name, lock(&self.replica)?.peer()],
+        )?;
+        let bytes = ConfigImage::encode_full(&config, &want, addresses, protocols)?;
+        let candidate = ConfigImage::decode(&bytes)?;
         if let Some(r) = &self.log.routes {
             routes::verify_addresses(
                 r,
                 d.confirmed.version,
                 &baseline.local_addresses(&self.name, true),
             )?;
-            routes::preflight_addresses(
-                r,
-                &ConfigImage::decode(&bytes)?.local_addresses(&self.name, true),
-                &want,
-            )?;
+            protocols::preflight(r, &baseline, &candidate, &self.name)?;
+            routes::preflight_addresses(r, &candidate.local_addresses(&self.name, true), &want)?;
         }
         let register = Command::Register {
             caller: d.role.clone(),

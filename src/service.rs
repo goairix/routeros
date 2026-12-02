@@ -647,7 +647,13 @@ impl Manager {
             Some(v) => v,
             None => return Ok(Reply::Err("version overflow".into())),
         };
-        if let Err(e) = protocols::prepare(records, &mut config, version, explicit_ospf) {
+        if let Err(e) = protocols::prepare(
+            records,
+            &mut config,
+            version,
+            explicit_ospf,
+            &want_addresses,
+        ) {
             return Ok(Reply::Err(e.to_string()));
         }
         if let Err(e) = next.commit(config, seconds, now) {

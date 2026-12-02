@@ -86,10 +86,7 @@ impl State {
         }
         let verify_local = |image: &Image| -> Result<()> {
             verify(image.id, image.text.as_bytes())?;
-            if let Some(a) = ConfigImage::decode(image.text.as_bytes())?.addresses {
-                a.validate(node, Some(peer))?;
-            }
-            Ok(())
+            ConfigImage::decode(image.text.as_bytes())?.validate_members(node, peer)
         };
         verify_local(&self.base)?;
         if let Some(s) = &self.staged {
@@ -267,9 +264,7 @@ impl Replica {
                 return Err(Error::other("stale replica ticket"));
             }
             let image = Image::new(t.candidate, candidate)?;
-            if let Some(a) = ConfigImage::decode(candidate)?.addresses {
-                a.validate(&self.state.node, Some(&self.state.peer))?;
-            }
+            ConfigImage::decode(candidate)?.validate_members(&self.state.node, &self.state.peer)?;
             let mut next = self.state.clone();
             next.term = t.origin.term;
             next.high_water = t.candidate.version;

@@ -844,6 +844,10 @@ def standby_bootstrap_preserves_identical_external_route(lab):
 if __name__ == "__main__":
     with contextlib.ExitStack() as cleanup:
         conflict = CASE == "standby_bootstrap_preserves_identical_external_route"
-        lab = Routers(cleanup, seed_standby_conflict if conflict else seed)
+        if CASE == "ospf_takeover_and_rollback":
+            from ospf_lab import OspfRouters, ospf_takeover_and_rollback
+            lab = OspfRouters(cleanup, seed)
+        else:
+            lab = Routers(cleanup, seed_standby_conflict if conflict else seed)
         topology(lab, managed=conflict)
         globals()[CASE](lab)

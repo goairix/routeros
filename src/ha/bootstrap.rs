@@ -215,6 +215,16 @@ impl History {
                 "pending configuration or route recovery must finish before bootstrap",
             ));
         }
+        if state
+            .routes
+            .as_ref()
+            .and_then(|r| r.ospf.as_ref())
+            .is_some_and(|p| !p.owned.is_empty() || p.journal.is_some() || p.replaying())
+        {
+            return Err(Error::other(
+                "withdraw standalone OSPF before bootstrap, then configure cluster node IDs",
+            ));
+        }
         let managed = verified_routes(node, &state)?;
         let addresses = state
             .routes

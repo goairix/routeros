@@ -33,8 +33,13 @@ class Routers(Lab):
     def call(self, n, *args, check=True):
         return run(CLI, "--state-dir", str(self.root / n), *args, check=check)
 
+    def node_env(self, n):
+        return None
+
     def start_node(self, n):
-        p = subprocess.Popen([CLI, "--state-dir", str(self.root / n), "serve"])
+        p = subprocess.Popen(
+            [CLI, "--state-dir", str(self.root / n), "serve"], env=self.node_env(n)
+        )
         self.nodes[n] = p
         self.stack.callback(self.stop, p)
         wait(

@@ -17,6 +17,7 @@ use super::{
     Family, Instance,
     frr::{Binding, Fact, Running},
 };
+use crate::interfaces::address::Address;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -347,6 +348,14 @@ impl Records {
         self.replay.is_some()
     }
     pub fn verify(&self) -> Result<()> {
+        for f in families(
+            &self.owned,
+            self.journal.as_ref().map_or(&self.owned, |j| &j.desired),
+        ) {
+            if self.generations.get(&f) != Some(&self.binding.generation(f)?) {
+                return Err(Error::other(format!("{} generation changed", f.daemon())));
+            }
+        }
         ready(
             self.journal
                 .as_ref()
@@ -375,6 +384,10 @@ impl Records {
 
 /// 在实际启用前从同一网络命名空间回读接口地址。被动 IPv6 接口也须具有可通告的前缀。
 pub fn ready(want: &Instances) -> Result<()> {
+    ready_after(want, &[], &[])
+}
+/// 联合预检使用候选地址及现场未受管地址；实际执行时再次观察内核，包含 DAD 结果。
+pub fn ready_after(want: &Instances, new: &[Address], old: &[Address]) -> Result<()> {
     if want.values().all(|i| i.interfaces.is_empty()) {
         return Ok(());
     }
@@ -386,7 +399,25 @@ pub fn ready(want: &Instances) -> Result<()> {
                 .find(|l| l["ifname"] == i.dev)
                 .and_then(|l| l["addr_info"].as_array())
                 .ok_or_else(|| Error::other(format!("missing OSPF interface {}", i.dev)))?;
-            let usable = rows.iter().any(|r| {
+            let usable = new.iter().any(|a| {
+                a.dev == i.dev
+                    && match (family, a.cidr.ip) {
+                        (Family::V2, std::net::IpAddr::V4(_)) => true,
+                        (Family::V3, std::net::IpAddr::V6(ip)) => {
+                            i.passive || ip.is_unicast_link_local()
+                        }
+                        _ => false,
+                    }
+            }) || rows.iter().any(|r| {
+                if old.iter().any(|a| {
+                    a.dev == i.dev
+                        && !new.contains(a)
+                        && r["local"]
+                            .as_str()
+                            .is_some_and(|s| s.parse::<std::net::IpAddr>().ok() == Some(a.cidr.ip))
+                }) {
+                    return false;
+                }
                 if r["tentative"] == true || r["dadfailed"] == true {
                     return false;
                 }
