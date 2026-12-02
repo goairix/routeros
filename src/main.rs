@@ -33,10 +33,18 @@ fn run() -> Result<()> {
                 .to_str()
                 .ok_or_else(|| Error::other("invalid node ID"))?
                 .to_owned();
+            // 将管理员看到的任期随请求发送，排队或重放的命令不能隔离后继主机。
+            let state = service::call(dir, Request::Status)?;
+            let expected = serde_json::from_value(
+                state
+                    .get("role")
+                    .ok_or_else(|| Error::other("HA arbiter required"))?
+                    .clone(),
+            )?;
             if action == "promote" {
-                Request::Promote { node }
+                Request::Promote { node, expected }
             } else {
-                Request::Rejoin { node }
+                Request::Rejoin { node, expected }
             }
         }
         (Some("serve"), []) => return service::serve(dir),

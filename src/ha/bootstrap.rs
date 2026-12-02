@@ -73,6 +73,20 @@ impl Config {
         if !label(&self.cluster) || self.nodes[0].id == self.nodes[1].id {
             return Err(Error::other("invalid cluster or duplicate node identity"));
         }
+        // 配置会随引导记录持久绑定，写盘前先拒绝无法分辨两台路由器与隔离端的配置。
+        if let Some(fence) = self.fence_netns.as_deref() {
+            let [a, b] = self.nodes.each_ref().map(|n| n.netns.as_deref());
+            if !label(fence)
+                || a.is_none()
+                || b.is_none()
+                || a == b
+                || [a, b].contains(&Some(fence))
+            {
+                return Err(Error::other(
+                    "fencing requires three distinct named namespaces",
+                ));
+            }
+        }
         self.arbiter_dir = location(&self.arbiter_dir)?;
         if self.arbiter_dir != location(dir)? {
             return Err(Error::other(

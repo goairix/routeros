@@ -1,8 +1,9 @@
 //! 隔离实验中的双栈转发门禁。仲裁器控制业务端口对端，节点控制本地 nftables 许可。
+mod fence;
+pub(super) use fence::{Fencer, TopologyId};
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
-    fs::{self, File},
+    fs::File,
     io::{Error, Result, Write},
     os::{
         fd::AsRawFd,
@@ -62,8 +63,10 @@ impl Namespace {
         Ok(())
     }
     fn run(&self, program: &str, args: &[&str], input: Option<&str>) -> Result<Vec<u8>> {
-        let mut cmd = Command::new(program);
-        cmd.args(args)
+        let mut cmd = Command::new("/usr/bin/timeout");
+        cmd.args(["-k", "1", "3", program])
+            .args(args)
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -91,9 +94,10 @@ impl Namespace {
         let out = child.wait_with_output()?;
         if !out.status.success() {
             return Err(Error::other(format!(
-                "{} in {}: {}",
+                "{} in {} ({}): {}",
                 program,
                 self.name,
+                out.status,
                 String::from_utf8_lossy(&out.stderr).trim()
             )));
         }
@@ -115,6 +119,7 @@ pub struct ForwardGate {
     _lock: UnixDatagram,
 }
 impl ForwardGate {
+    /// 获取已由隔离控制器初始化的命名空间写锁，进程退出时释放。
     pub fn acquire(name: &str) -> Result<Self> {
         Self::in_namespace(Namespace::open(name)?, false)
     }
@@ -228,7 +233,6 @@ impl ForwardGate {
     /// earliest 是节点计入往返耗时及漂移后得到的最早到期时刻。同一版本只可使用已有元素。
     pub fn candidate(&self, term: u64, version: u64, earliest: Instant) -> Result<()> {
         self.owner(term)?;
-        self.close()?;
         let rows = self.validate()?;
         let sets: Vec<_> = rows.iter().filter_map(|r| r.get("set")).collect();
         let name = format!("v{version}");
@@ -249,12 +253,13 @@ impl ForwardGate {
                 batch.push_str(&format!("delete set {TABLE} v{old}\n"));
             }
         }
+        self.close()?;
         if !existing {
-            // JSON ABI 以整秒截断 expires；保留一秒的读回误差及安装时间。预算不足时保持关闭。
+            // 留出安装和读回耗时；安全界限由实际元素剩余时间核实。
             let ttl = earliest
                 .saturating_duration_since(Instant::now())
                 .as_millis()
-                .checked_sub(1100)
+                .checked_sub(50)
                 .filter(|ms| *ms > 0)
                 .ok_or_else(|| Error::other("insufficient candidate gate budget"))?;
             batch.push_str(&format!("create set {TABLE} {name} {{ type nf_proto; flags timeout; }}\nadd element {TABLE} {name} {{ ipv4 timeout {ttl}ms, ipv6 timeout {ttl}ms }}"));
@@ -273,245 +278,72 @@ impl ForwardGate {
             .filter(|a| a.len() == 2)
             .ok_or_else(|| Error::other("candidate permit expired"))?;
         for family in ["ipv4", "ipv6"] {
-            let seconds = elems
+            if !elems
                 .iter()
-                .map(|v| &v["elem"])
-                .find(|e| e["val"] == family)
-                .and_then(|e| e["expires"].as_u64())
-                .ok_or_else(|| Error::other("missing timed family permit"))?;
-            let upper = Duration::from_secs(seconds.saturating_add(1));
-            if upper >= earliest.saturating_duration_since(Instant::now()) {
-                return Err(Error::other("kernel expiry exceeds safe bound"));
+                .any(|v| v["elem"]["val"] == family && v["elem"]["expires"].is_u64())
+            {
+                return Err(Error::other("missing timed family permit"));
             }
+        }
+        // nft 1.0 的 JSON 会将 expires 截断到秒。文本保留毫秒，即使只剩不到一秒也可核实边界。
+        let out = self
+            .ns
+            .run("nft", &["list", "set", "inet", "routeros_ha", &name], None)?;
+        let text = std::str::from_utf8(&out).map_err(Error::other)?;
+        let expiries: Vec<_> = text.split_whitespace().collect();
+        let mut remaining = expiries
+            .windows(2)
+            .filter(|w| w[0] == "expires")
+            .map(|w| parse_timeout(w[1].trim_end_matches(',')));
+        let invalid = || Error::other("cannot verify both kernel timeouts");
+        let max = remaining
+            .next()
+            .ok_or_else(invalid)??
+            .max(remaining.next().ok_or_else(invalid)??);
+        if remaining.next().is_some()
+            || max.saturating_add(Duration::from_millis(1))
+                >= earliest.saturating_duration_since(Instant::now())
+        {
+            return Err(Error::other("kernel expiry exceeds safe bound"));
         }
         // 此批只引用已开始倒数的集合。即使在这里暂停，恢复也不能续期。
         self.batch(&format!(
             "add rule {TABLE} transit meta nfproto @{name} accept"
-        ))
-    }
-}
-
-/// 持久隔离证据绑定两端命名空间及 veth 身份，名称复用不能证明旧主已经下线。
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(super) struct TopologyId {
-    boot: String,
-    fence_ns: u64,
-    node_ns: [u64; 2],
-    ports: [Vec<Port>; 2],
-}
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-struct Port {
-    name: String,
-    index: u64,
-    mac: String,
-    peer_index: u64,
-    peer_mac: String,
-}
-
-/// 隔离控制器只修改专属命名空间中的 veth 对端，两台节点中所有业务设备均须被覆盖。
-pub(super) struct Fencer {
-    ns: Namespace,
-    nodes: [Namespace; 2],
-    ports: [Vec<String>; 2],
-    _writer: UnixDatagram,
-}
-
-impl Fencer {
-    pub(super) fn open(name: &str, nodes: [&str; 2], ports: [Vec<String>; 2]) -> Result<Self> {
-        let ns = Namespace::open(name)?;
-        let nodes = [Namespace::open(nodes[0])?, Namespace::open(nodes[1])?];
-        if ns.same(&nodes[0].fd)? || ns.same(&nodes[1].fd)? || nodes[0].same(&nodes[1].fd)? {
-            return Err(Error::other(
-                "fencer and routers require distinct namespaces",
-            ));
-        }
-        let writer = ns.lock(b"routeros.ha.fencer.writer")?;
-        Ok(Self {
-            ns,
-            nodes,
-            ports,
-            _writer: writer,
-        })
-    }
-    fn links(ns: &Namespace) -> Result<Vec<Value>> {
-        ns.json("ip", &["-j", "-d", "link", "show"])?
-            .as_array()
-            .cloned()
-            .ok_or_else(|| Error::other("invalid link inventory"))
-    }
-    fn peer_nsid(ns: &Namespace, peer: &Namespace) -> Result<u64> {
-        if !peer.same(&File::open(Path::new("/var/run/netns").join(&peer.name))?)? {
-            return Err(Error::other("namespace binding changed"));
-        }
-        ns.json("ip", &["-j", "netns", "list-id"])?
-            .as_array()
-            .and_then(|rows| rows.iter().find(|row| row["name"] == peer.name))
-            .and_then(|row| row["nsid"].as_u64())
-            .ok_or_else(|| Error::other("cannot verify peer namespace ID"))
-    }
-    fn inventory(&self, node: usize, links: &[Value]) -> Result<Vec<Port>> {
-        let ns = &self.nodes[node];
-        let peer_links = Self::links(ns)?;
-        let remote = Self::peer_nsid(&self.ns, ns)?;
-        let local = Self::peer_nsid(ns, &self.ns)?;
-        let mut ports = Vec::new();
-        let mut covered = BTreeSet::new();
-        for name in &self.ports[node] {
-            let p = links
-                .iter()
-                .find(|p| p["ifname"] == *name)
-                .ok_or_else(|| Error::other(format!("missing fence port {name}")))?;
-            let num = |p: &Value, k: &str| {
-                p[k].as_u64()
-                    .ok_or_else(|| Error::other("invalid interface index"))
-            };
-            let index = num(p, "ifindex")?;
-            let peer_index = num(p, "link_index")?;
-            let q = peer_links
-                .iter()
-                .find(|q| {
-                    q["ifindex"] == peer_index
-                        && q["link_index"] == index
-                        && q["link_netnsid"] == local
-                })
-                .ok_or_else(|| Error::other("unverified veth peer"))?;
-            if p["link_netnsid"] != remote
-                || p["linkinfo"]["info_kind"] != "veth"
-                || q["linkinfo"]["info_kind"] != "veth"
-                || !covered.insert(peer_index)
-            {
-                return Err(Error::other("fence port is not an exclusive veth peer"));
-            }
-            let mac = |p: &Value| {
-                p["address"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| Error::other("missing veth MAC"))
-            };
-            ports.push(Port {
-                name: name.clone(),
-                index,
-                peer_index,
-                mac: mac(p)?,
-                peer_mac: mac(q)?,
-            });
-        }
-        for q in &peer_links {
-            if q["link_type"] == "loopback"
-                || q["ifindex"].as_u64().is_some_and(|i| covered.contains(&i))
-            {
-                continue;
-            }
-            // Linux 会自动创建未启用的 fallback 隧道。额外 veth 即使当前 DOWN 也必须列入隔离范围。
-            if !is_up(q)?
-                && matches!(
-                    (q["ifname"].as_str(), q["linkinfo"]["info_kind"].as_str()),
-                    (Some("tunl0"), Some("ipip"))
-                        | (Some("gre0"), Some("gre"))
-                        | (Some("gretap0"), Some("gretap"))
-                        | (Some("erspan0"), Some("erspan"))
-                        | (Some("ip_vti0"), Some("vti"))
-                        | (Some("ip6_vti0"), Some("vti6"))
-                        | (Some("sit0"), Some("sit"))
-                        | (Some("ip6tnl0"), Some("ip6tnl"))
-                        | (Some("ip6gre0"), Some("ip6gre"))
-                )
-            {
-                continue;
-            }
-            return Err(Error::other(format!(
-                "uncovered router interface {}",
-                q["ifname"]
-            )));
-        }
-        Ok(ports)
-    }
-    pub(super) fn inspect(&self) -> Result<TopologyId> {
-        let links = Self::links(&self.ns)?;
-        Ok(TopologyId {
-            boot: fs::read_to_string("/proc/sys/kernel/random/boot_id")?
-                .trim()
-                .into(),
-            fence_ns: self.ns.fd.metadata()?.ino(),
-            node_ns: [
-                self.nodes[0].fd.metadata()?.ino(),
-                self.nodes[1].fd.metadata()?.ino(),
-            ],
-            ports: [self.inventory(0, &links)?, self.inventory(1, &links)?],
-        })
-    }
-    /// 回读行政 UP 标记，并再验两端身份及全量覆盖。半途失败不得用于换任。
-    fn ports(&self, node: usize, up: bool, identity: &TopologyId) -> Result<()> {
-        if self.inspect()? != *identity {
-            return Err(Error::other("fencing topology changed"));
-        }
-        for p in &identity.ports[node] {
-            self.ns.run(
-                "ip",
-                &[
-                    "link",
-                    "set",
-                    "dev",
-                    &p.name,
-                    if up { "up" } else { "down" },
-                ],
-                None,
-            )?;
-        }
-        let links = Self::links(&self.ns)?;
-        for p in &identity.ports[node] {
-            let row = links
-                .iter()
-                .find(|r| r["ifindex"] == p.index && r["ifname"] == p.name)
-                .ok_or_else(|| Error::other("fenced port disappeared"))?;
-            if is_up(row)? != up {
-                return Err(Error::other("fence port state not acknowledged"));
-            }
-        }
-        if self.inspect()? != *identity {
-            return Err(Error::other("veth changed during fencing"));
-        }
-        Ok(())
-    }
-    /// 所有业务端口已关闭且回读一致后，才可提交新任期。
-    pub(super) fn fence(&self, node: usize, id: &TopologyId) -> Result<()> {
-        self.ports(node, false, id)
-    }
-    pub(super) fn park(&self, node: usize, id: &TopologyId) -> Result<ForwardGate> {
-        self.fence(node, id)?;
-        let gate = ForwardGate::in_namespace(
-            Namespace {
-                name: self.nodes[node].name.clone(),
-                fd: self.nodes[node].fd.try_clone()?,
-            },
-            true,
-        )?;
-        if !gate.ns.same(&self.nodes[node].fd)? {
-            return Err(Error::other("router namespace changed"));
-        }
-        gate.role(None)?;
-        Ok(gate)
-    }
-    pub(super) fn reconnect(
-        &self,
-        node: usize,
-        id: &TopologyId,
-        gate: &ForwardGate,
-        term: Option<u64>,
-    ) -> Result<()> {
-        gate.role(term)?;
-        if let Err(e) = self.ports(node, true, id) {
-            self.fence(node, id)?;
-            return Err(e);
+        ))?;
+        if Instant::now() >= earliest {
+            self.close()?;
+            return Err(Error::other("candidate expired during gate installation"));
         }
         Ok(())
     }
 }
 
-fn is_up(link: &Value) -> Result<bool> {
-    Ok(link["flags"]
-        .as_array()
-        .ok_or_else(|| Error::other("invalid administrative flags"))?
-        .iter()
-        .any(|f| f == "UP"))
+/// nft 的文本时长可含连续单位，如 2s35ms；未知单位和溢出均保持关门。
+fn parse_timeout(mut s: &str) -> Result<Duration> {
+    let mut total = 0u64;
+    let invalid = || Error::other("invalid nft expiry duration");
+    if s.is_empty() {
+        return Err(invalid());
+    }
+    while !s.is_empty() {
+        let n = s.bytes().take_while(u8::is_ascii_digit).count();
+        let value = s[..n].parse::<u64>().map_err(Error::other)?;
+        s = &s[n..];
+        let (unit, scale) = [
+            ("ms", 1),
+            ("s", 1000),
+            ("m", 60_000),
+            ("h", 3_600_000),
+            ("d", 86_400_000),
+        ]
+        .into_iter()
+        .find(|(unit, _)| s.starts_with(unit))
+        .ok_or_else(invalid)?;
+        total = value
+            .checked_mul(scale)
+            .and_then(|v| v.checked_add(total))
+            .ok_or_else(invalid)?;
+        s = &s[unit.len()..];
+    }
+    Ok(Duration::from_millis(total))
 }

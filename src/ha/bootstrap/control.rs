@@ -29,41 +29,42 @@ pub(super) fn serve(dir: &Path, cfg: Config, store: Store, seed: Checkpoint) -> 
         [a.ports.clone(), b.ports.clone()],
     )?;
     let ids = cfg.ids();
-    let witness_store = |node: &Node| {
-        let path = node.dir.join("role-witness");
-        if path.exists() {
-            Store::open_existing(&path)
-        } else {
-            Store::open(&path)
-        }
-    };
-    let mut stores = [witness_store(a)?, witness_store(b)?];
-    let read = |s: &Store| -> Result<Option<Witness>> {
-        if s.contains(Kind::Fence)? {
-            let w = s.read_ha(Kind::Fence)?;
-            s.sync_directory()?;
-            Ok(Some(w))
-        } else {
-            Ok(None)
-        }
-    };
-    let mut witness = read(&stores[0])?;
-    if witness != read(&stores[1])? {
+    let (mut authority, mut stores, mut witness) = restore(store, [a, b], seed)?;
+    // 重启从独立证据恢复后重新验证业务路径。无主时隔离两端。
+    // 接线中断时统一保持隔离，管理通道可用于核对后按同一任期显式重接。
+    let topology = fencer.inspect()?;
+    if witness.as_ref().is_some_and(|w| w.topology != topology) {
         return Err(Error::other(
-            "role witnesses disagree; verify last fenced decision",
+            "fencing topology differs from last role witness",
         ));
     }
-    let mut authority = Authority::open(store, &witness.as_ref().map_or(seed, |w| w.checkpoint))?;
+    let role = authority.status()?.role;
+    match role
+        .owner
+        .as_ref()
+        .and_then(|n| ids.iter().position(|id| id == n))
+    {
+        None => {
+            fencer.fence(0, &topology)?;
+            fencer.fence(1, &topology)?;
+        }
+        Some(i) => {
+            fencer.fence(1 - i, &topology)?;
+            if !fencer.online(i, &topology)? {
+                fencer.fence(i, &topology)?;
+            }
+        }
+    }
     let socket = ArbiterSocket::bind(dir, authority.store_mut())?;
     let mut uncertain = false;
     socket.serve(|req| {
         if uncertain {
             return Err(Error::other("fenced role decision requires recovery"));
         }
-        let (node, rejoin) = match req {
+        let (node, expected, rejoin) = match req {
             Request::Status => return status(&authority),
-            Request::Promote { node } => (node, false),
-            Request::Rejoin { node } => (node, true),
+            Request::Promote { node, expected } => (node, expected, false),
+            Request::Rejoin { node, expected } => (node, expected, true),
             _ => return Err(Error::other("unsupported arbiter operation")),
         };
         let i = ids
@@ -71,7 +72,10 @@ pub(super) fn serve(dir: &Path, cfg: Config, store: Store, seed: Checkpoint) -> 
             .position(|id| *id == node)
             .ok_or_else(|| Error::other("unknown cluster node"))?;
         let prior = authority.status()?;
-        if prior.role.owner.as_ref() == Some(&node) || (rejoin && prior.role.owner.is_none()) {
+        if prior.role != expected {
+            return Err(Error::other("role changed since request was prepared"));
+        }
+        if rejoin && (prior.role.owner.as_ref() == Some(&node) || prior.role.owner.is_none()) {
             return Err(Error::other("operation requires a standby node"));
         }
         let topology = fencer.inspect()?;
@@ -79,6 +83,15 @@ pub(super) fn serve(dir: &Path, cfg: Config, store: Store, seed: Checkpoint) -> 
             return Err(Error::other(
                 "fencing topology differs from last role witness",
             ));
+        }
+        if prior.role.owner.as_ref() == Some(&node) {
+            // 同任期的恢复不分配新任期，健康主机也不因重复请求中断转发。
+            if !fencer.online(i, &topology)? {
+                fencer.fence(1 - i, &topology)?;
+                let gate = fencer.park(i, &topology)?;
+                fencer.reconnect(i, &topology, &gate, Some(prior.role.term))?;
+            }
+            return status(&authority);
         }
         let parked = fencer.park(i, &topology)?;
         if rejoin {
@@ -112,4 +125,43 @@ pub(super) fn serve(dir: &Path, cfg: Config, store: Store, seed: Checkpoint) -> 
         }
         status(&authority)
     })
+}
+
+/// 先只读核对两份独立证据与仲裁快照。只有已核实的无主初始状态才能新建证据目录。
+fn restore(
+    store: Store,
+    nodes: [&Node; 2],
+    seed: Checkpoint,
+) -> Result<(Authority, [Store; 2], Option<Witness>)> {
+    let paths = nodes.map(|n| n.dir.join("role-witness"));
+    let open = |p: &Path| match fs::symlink_metadata(p) {
+        Ok(_) => Store::open_existing(p).map(Some),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let stores = [open(&paths[0])?, open(&paths[1])?];
+    let read = |s: Option<&Store>| -> Result<Option<Witness>> {
+        if let Some(s) = s
+            && s.contains(Kind::Fence)?
+        {
+            let w = s.read_ha(Kind::Fence)?;
+            s.sync_directory()?;
+            return Ok(Some(w));
+        }
+        Ok(None)
+    };
+    let witness = read(stores[0].as_ref())?;
+    if witness != read(stores[1].as_ref())? {
+        return Err(Error::other(
+            "role witnesses disagree; verify last fenced decision",
+        ));
+    }
+    let authority = Authority::open(store, &witness.as_ref().map_or(seed, |w| w.checkpoint))?;
+    let [left, right] = stores;
+    let initialize = |s: Option<Store>, p: &Path| s.map_or_else(|| Store::open(p), Ok);
+    Ok((
+        authority,
+        [initialize(left, &paths[0])?, initialize(right, &paths[1])?],
+        witness,
+    ))
 }

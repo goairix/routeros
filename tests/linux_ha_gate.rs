@@ -19,6 +19,9 @@ fn run(case: &str) {
             let result = match line.as_str() {
                 "confirmed" => gate.confirmed(term),
                 "candidate" => gate.candidate(term, 42, Instant::now() + Duration::from_secs(4)),
+                "stale" => gate.candidate(term, 41, Instant::now() + Duration::from_secs(4)),
+                "short" => gate.candidate(term, 44, Instant::now() + Duration::from_millis(800)),
+                "delayed" => gate.candidate(term, 45, Instant::now() + Duration::from_millis(800)),
                 "expired" => gate.candidate(term, 43, Instant::now()),
                 "close" => gate.close(),
                 _ => panic!("unknown worker command"),

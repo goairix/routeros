@@ -79,6 +79,25 @@ fn fails(o: Output, reason: &str) {
 }
 
 #[test]
+fn invalid_fence_names_are_rejected_before_binding_nodes() {
+    let lab = Lab::new();
+    let mut config: Value = serde_json::from_slice(&fs::read(&lab.cfg).unwrap()).unwrap();
+    for (fencer, a, b) in [
+        ("lab-f", None, Some("b")),
+        ("../f", Some("a"), Some("b")),
+        ("a", Some("a"), Some("b")),
+        ("lab-f", Some("a"), Some("a")),
+    ] {
+        config["fence_netns"] = json!(fencer);
+        config["nodes"][0]["netns"] = json!(a);
+        config["nodes"][1]["netns"] = json!(b);
+        fs::write(&lab.cfg, config.to_string()).unwrap();
+        fails(lab.init(), "fencing requires");
+        assert!(!lab.a.exists() && !lab.b.exists() && !lab.arb.exists());
+    }
+}
+
+#[test]
 fn empty_standby_private_arbiter_and_missing_database() {
     let lab = Lab::new();
     let old = snapshot(&lab.a, 41, 47, 3);

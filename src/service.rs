@@ -39,9 +39,11 @@ pub enum Request {
     /// 实验仲裁器隔离旧主后换任；返回节点只能在关闭本地门禁后重接端口。
     Promote {
         node: String,
+        expected: crate::ha::authority::Role,
     },
     Rejoin {
         node: String,
+        expected: crate::ha::authority::Role,
     },
     /// 查询版本、待确认编号和确认期限。
     Status,
@@ -50,14 +52,9 @@ pub enum Request {
     /// 核对现场并继续上次未能完成的恢复。
     Reconcile,
     /// 仅确认与 id 匹配的变更。
-    Confirm {
-        id: u64,
-    },
+    Confirm { id: u64 },
     /// 临时应用配置，seconds 指定确认窗口的秒数。
-    Commit {
-        config: Config,
-        seconds: u64,
-    },
+    Commit { config: Config, seconds: u64 },
 }
 
 #[derive(Serialize, Deserialize)]
