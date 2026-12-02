@@ -157,3 +157,141 @@ fn prefix_list(
     globals.insert(list.clone(), lines);
     Ok(list)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ebgp_frr_rejects_external_references() {
+        let text = "frr version 8.4.4\nfrr defaults traditional\nroute-map FOREIGN permit 5\n match ip address prefix-list ROS_BGP_PL_x\nexit\n";
+        assert!(Running::parse(text).is_err());
+        assert!(Running::parse("frr version 8.4.4\nfrr defaults traditional\nrouter bgp 65010\n bgp router-id 192.0.2.1\nexit\n").unwrap().0.len()==2);
+    }
+}
+
+use crate::protocols::frr::Binding;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// 一项 FRR 配置及其所在上下文。地址族目录可为空，只有其中的实际命令产生所有权。
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Line {
+    pub context: Vec<String>,
+    pub text: String,
+}
+/// 仅包含默认 BGP 实例和本项目命名空间的策略对象；观察到外部引用即停止写入。
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Running(pub BTreeSet<Line>);
+fn owned_top(text: &str) -> bool {
+    let words: Vec<_> = text.split_whitespace().collect();
+    match words.as_slice() {
+        ["router", "bgp", _] => true,
+        ["route-map", name, ..]
+        | ["ip" | "ipv6", "prefix-list", name, ..]
+        | ["bgp", "as-path", "access-list", name, ..] => name.starts_with("ROS_BGP_"),
+        _ => false,
+    }
+}
+impl Running {
+    pub fn parse(text: &str) -> Result<Self> {
+        if !text.starts_with("frr version ")
+            || !text.ends_with('\n')
+            || !text.lines().any(|s| s == "frr defaults traditional")
+        {
+            return Err(Error::other(
+                "unsupported or incomplete BGP running configuration",
+            ));
+        }
+        let mut result = Self::default();
+        let mut context = Vec::<String>::new();
+        for raw in text.lines() {
+            let command = raw.trim();
+            if command.is_empty() || command == "!" {
+                continue;
+            }
+            if command == "exit-address-family" {
+                context.truncate(1);
+                continue;
+            }
+            if command == "exit" || command == "end" {
+                context.clear();
+                continue;
+            }
+            if !raw.starts_with(' ') {
+                context.clear();
+            }
+            if context.len() == 1 && command.starts_with("address-family ") {
+                context.push(command.into());
+                continue;
+            }
+            let owned = owned_top(context.first().map(String::as_str).unwrap_or(command));
+            if owned {
+                result.0.insert(Line {
+                    context: context.clone(),
+                    text: command.into(),
+                });
+            } else if command
+                .split_whitespace()
+                .any(|x| x.starts_with("ROS_BGP_"))
+            {
+                return Err(Error::other(format!("external FRR reference: {command}")));
+            }
+            if context.is_empty()
+                && (command.starts_with("router ")
+                    || command.starts_with("route-map ")
+                    || !owned && !raw.starts_with(' '))
+            {
+                context.push(command.into());
+            }
+        }
+        Ok(result)
+    }
+    /// 将同一受管目标编译成有依赖顺序的条目，用于现场差异与逐项回读。
+    pub fn ordered(
+        instance: Option<&Instance>,
+        publish: bool,
+        links: &BTreeSet<String>,
+    ) -> Result<Vec<Line>> {
+        let mut lines = vec![];
+        let mut context = Vec::<String>::new();
+        if let Some(i) = instance {
+            for text in commands(i, publish, links)? {
+                match text.as_str() {
+                    "exit" => context.clear(),
+                    "exit-address-family" => context.truncate(1),
+                    "bgp ebgp-requires-policy" => (), // 此处只接受 traditional；显式关闭会出现在现场投影中并产生冲突。
+                    _ if text.starts_with("address-family ") => context.push(text),
+                    _ => {
+                        lines.push(Line {
+                            context: context.clone(),
+                            text: text.clone(),
+                        });
+                        if text.starts_with("router bgp ") || text.starts_with("route-map ") {
+                            context.push(text);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(lines)
+    }
+}
+pub fn read_running(binding: &Binding) -> Result<Running> {
+    Running::parse(&binding.session("bgpd")?.cmd("write terminal")?)
+}
+/// 来自对应地址族的邻居、实际接受以及实际发出的路由分别返回。
+pub fn read_peer(binding: &Binding, peer: std::net::IpAddr) -> Result<Value> {
+    let family = if peer.is_ipv4() { "ipv4" } else { "ipv6" };
+    let mut v = serde_json::json!({});
+    let mut s = binding.session("bgpd")?;
+    for (field, suffix) in [
+        ("neighbor", ""),
+        ("accepted", " routes"),
+        ("advertised", " advertised-routes"),
+    ] {
+        v[field] = serde_json::from_str(&s.cmd(&format!(
+            "show bgp {family} unicast neighbors {peer}{suffix} json"
+        ))?)?;
+    }
+    Ok(v)
+}
