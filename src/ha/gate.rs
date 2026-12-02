@@ -123,6 +123,18 @@ impl ForwardGate {
     pub fn acquire(name: &str) -> Result<Self> {
         Self::in_namespace(Namespace::open(name)?, false)
     }
+    /// 路由执行线程及其子线程固定在同一个非默认命名空间，Unix 路径套接字仍可访问。
+    pub(super) fn enter_router(name: &str) -> Result<()> {
+        Namespace::open(name)?.enter()
+    }
+    /// 门禁与路由写入须属于同一内核现场；命名空间名称被重绑时拒绝继续。
+    pub(super) fn local(name: &str, initialize: bool) -> Result<Self> {
+        let ns = Namespace::open(name)?;
+        if !ns.same(&File::open("/proc/thread-self/ns/net")?)? {
+            return Err(Error::other("route and gate namespaces differ"));
+        }
+        Self::in_namespace(ns, initialize)
+    }
     fn in_namespace(ns: Namespace, initialize: bool) -> Result<Self> {
         let lock = ns.lock(b"routeros.ha.gate.writer")?;
         let gate = Self { ns, _lock: lock };

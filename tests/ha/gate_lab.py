@@ -25,13 +25,16 @@ def run(*args, check=True):
 
 
 class Lab:
-    def __init__(self, stack):
+    def __init__(self, stack, before_init=None):
         self.stack = stack
         self.root = pathlib.Path(stack.enter_context(tempfile.TemporaryDirectory()))
         self.names = {n: f"rg{os.getpid()}{n}" for n in "fabxy"}
         for ns in self.names.values():
             run("ip", "netns", "add", ns)
             stack.callback(run, "ip", "netns", "del", ns)
+        if before_init:
+            self.ip("b", "link", "add", "offset", "type", "dummy")
+            self.ip("b", "link", "del", "offset")
         for net, endpoint in enumerate("xy", 1):
             bridge = f"br{net}"
             self.ip("f", "link", "add", bridge, "type", "bridge")
@@ -110,6 +113,8 @@ class Lab:
                 }
             )
         )
+        if before_init:
+            before_init(self)
         self.cli("ha", "init", "--config", str(config))
         self.start()
 

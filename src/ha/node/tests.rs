@@ -105,6 +105,9 @@ impl Peers for Fake {
         }
         Ok(r)
     }
+    fn standby_gate(&self) -> Result<Box<dyn Gate>> {
+        self.gate(0)
+    }
     fn gate(&self, _: u64) -> Result<Box<dyn Gate>> {
         Ok(Box::new(TestGate(
             self.gate.clone(),

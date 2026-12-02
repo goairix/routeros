@@ -488,6 +488,7 @@ pub(super) struct NodeSetup {
     pub remote: super::wire::Endpoint,
     pub replica: Replica,
     pub journal: super::node::Journal,
+    pub seed_routes: Option<crate::routes::recovery::Records>,
 }
 pub(super) fn open_node(dir: &Path) -> Result<NodeSetup> {
     let dir = location(dir)?;
@@ -527,6 +528,18 @@ pub(super) fn open_node(dir: &Path) -> Result<NodeSetup> {
         node: binding.peer.clone(),
         peer: binding.node.clone(),
     };
+    // 初次接线只导入本节点的原始所有权证据，不能用复制的逻辑正文认领现场条目。
+    if m.sources[i] != backup.original.as_ref().map(|s| digest(s.as_bytes())) {
+        return Err(Error::other(
+            "node backup differs from bootstrap source digest",
+        ));
+    }
+    let seed_routes = backup
+        .original
+        .as_deref()
+        .map(serde_json::from_str::<State>)
+        .transpose()?
+        .and_then(|state| state.routes);
     Ok(NodeSetup {
         name: binding.node.clone(),
         namespace: m.config.nodes[i]
@@ -538,6 +551,7 @@ pub(super) fn open_node(dir: &Path) -> Result<NodeSetup> {
         remote,
         replica: Replica::open(store, &binding.cluster, &binding.node, &binding.peer)?,
         journal,
+        seed_routes,
     })
 }
 

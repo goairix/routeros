@@ -190,10 +190,23 @@ pub fn apply(
         if expired() {
             return Ok(Err(Error::other("confirmation deadline reached")));
         }
-        if let Err(e) = check(b, c.route(), c.before.as_ref()) {
+        // 接管或重启后只重做有证据的步骤。Adding 时发现同值条目仍不能证明是本机写入。
+        if c.step == Step::Applied {
+            if let Err(e) = check(b, c.route(), c.after.as_ref()) {
+                return Ok(Err(e));
+            }
+            continue;
+        }
+        let vacant = matches!(c.step, Step::Removed | Step::Adding);
+        if !vacant && !matches!(c.step, Step::Planned | Step::Removing) {
+            return Ok(Err(Error::other("cannot apply a route being rolled back")));
+        }
+        if let Err(e) = check(b, c.route(), if vacant { None } else { c.before.as_ref() }) {
             return Ok(Err(e));
         }
-        if let Some(old) = &c.before {
+        if let Some(old) = &c.before
+            && !vacant
+        {
             j.changes[idx].step = Step::Removing;
             save(j)?;
             if let Err(e) = b

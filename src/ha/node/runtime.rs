@@ -35,13 +35,26 @@ impl Peers for Local {
     fn gate(&self, term: u64) -> Result<Box<dyn Gate>> {
         #[cfg(target_os = "linux")]
         {
-            let gate = crate::ha::gate::ForwardGate::acquire(&self.namespace)?;
+            let gate = crate::ha::gate::ForwardGate::local(&self.namespace, false)?;
             gate.owner(term)?;
             Ok(Box::new(gate))
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (&self.namespace, term);
+            Err(err("HA forwarding requires Linux"))
+        }
+    }
+    fn standby_gate(&self) -> Result<Box<dyn Gate>> {
+        #[cfg(target_os = "linux")]
+        {
+            Ok(Box::new(crate::ha::gate::ForwardGate::local(
+                &self.namespace,
+                true,
+            )?))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
             Err(err("HA forwarding requires Linux"))
         }
     }
@@ -94,13 +107,24 @@ fn listen_peer(endpoint: Endpoint, arb: PathBuf, replica: Shared) -> Result<()> 
                 let result = (|| {
                     let t = registered(&arb)?;
                     endpoint.receive(&mut stream, &t, |ticket, base, candidate| {
-                        Node::<Local>::usable(base)?;
-                        Node::<Local>::usable(candidate)?;
+                        let baseline = ConfigImage::decode(base)?;
+                        let candidate_image = ConfigImage::decode(candidate)?;
                         let mut local = lock(&replica)?;
+                        let journal = local.store().read_ha::<Journal>(HaSnapshot::Node)?;
+                        if journal.applied != Some(ticket.base) || journal.applying.is_some() {
+                            return Err(err("standby has not applied the confirmed baseline"));
+                        }
+                        routes::preflight(
+                            journal
+                                .routes
+                                .as_ref()
+                                .ok_or_else(|| err("missing route journal"))?,
+                            &baseline.managed,
+                            &candidate_image.managed,
+                        )?;
                         if let Some(old) = local.staged().filter(|old| *old != ticket).cloned() {
                             let d = decide(&arb, Command::Probe { id: old.request })?;
                             let r = d.record.ok_or_else(|| err("previous stage unresolved"))?;
-                            let journal = local.store().read_ha::<Journal>(HaSnapshot::Node)?;
                             let discard = if r.phase == Phase::Confirmed {
                                 r.ticket.base
                             } else {
@@ -126,6 +150,10 @@ fn listen_peer(endpoint: Endpoint, arb: PathBuf, replica: Shared) -> Result<()> 
 }
 pub(crate) fn serve(dir: &Path) -> Result<()> {
     let setup = bootstrap::open_node(dir)?;
+    #[cfg(target_os = "linux")]
+    crate::ha::gate::ForwardGate::enter_router(&setup.namespace)?;
+    // 节点线程及复制接收线程共享这个命名空间的唯一路由写锁。
+    let _writer = linux::writer_lock()?;
     let replica = Arc::new(Mutex::new(setup.replica));
     let io = Local {
         arbiter: setup.arbiter.clone(),
@@ -133,6 +161,25 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
         namespace: setup.namespace,
     };
     let mut node = Node::new(setup.name, io, replica.clone(), setup.journal);
+    if node.log.route_state_ready != node.log.routes.is_some() {
+        return Err(err("incomplete HA route ownership journal"));
+    }
+    if !node.log.route_state_ready {
+        let records = match setup.seed_routes {
+            Some(r) => r,
+            None => Records {
+                format: 1,
+                context: linux::context()?,
+                owned: vec![],
+                restore_queue: vec![],
+                journal: None,
+            },
+        };
+        node.save(|s| {
+            s.routes = Some(records);
+            s.route_state_ready = true
+        })?;
+    }
     // 在首次读取仲裁之前撤下旧进程留下的许可；没有初始化门禁的备机由外侧端口隔离。
     #[cfg(target_os = "linux")]
     if let Ok(g) = crate::ha::gate::ForwardGate::acquire(&node.io.namespace) {
@@ -158,7 +205,17 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
                     seconds,
                 } => node.commit(&request, config, seconds),
                 Request::HaConfirm { request, id } => node.confirm(&request, id),
-                Request::RouteShow | Request::Reconcile => Err(err("HA route executor not ready")),
+                Request::RouteShow => Ok(Value::Array(routes::inventory(
+                    node.log
+                        .routes
+                        .as_ref()
+                        .ok_or_else(|| err("missing route journal"))?,
+                )?)),
+                Request::Reconcile => {
+                    node.sample()?;
+                    node.tick()?;
+                    node.status(None)
+                }
                 _ => Err(err(
                     "HA node requires an identified configuration operation",
                 )),

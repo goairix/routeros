@@ -6,7 +6,11 @@ use super::{
     digest,
     replica::Replica,
 };
-use crate::{store::HaSnapshot, transaction::Config};
+use crate::{
+    routes::{desired, linux, recovery::Records},
+    store::HaSnapshot,
+    transaction::Config,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -17,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod routes;
 mod runtime;
 pub(crate) use runtime::serve;
 #[cfg(test)]
@@ -35,6 +40,7 @@ trait Peers {
     fn decide(&mut self, c: Command) -> Result<Decision>;
     fn replicate(&mut self, t: &Ticket, base: &[u8], bytes: &[u8]) -> Result<Receipt>;
     fn gate(&self, term: u64) -> Result<Box<dyn Gate>>;
+    fn standby_gate(&self) -> Result<Box<dyn Gate>>;
 }
 /// 一次应用期间独占门禁；准备许可与最终放行之间可以安全写入和回读。
 trait Gate {
@@ -56,6 +62,11 @@ struct Intent {
 #[serde(deny_unknown_fields)]
 pub(super) struct Journal {
     arbiter: PathBuf,
+    /// 升级时只导入一次本机引导证据；标记就绪后缺少日志不得按空所有权重建。
+    #[serde(default)]
+    route_state_ready: bool,
+    #[serde(default)]
+    routes: Option<Records>,
     #[serde(deserialize_with = "Option::deserialize")]
     intent: Option<Intent>,
     /// applying 先于本机变更持久化，applied 在正文核验后持久化并回读。
@@ -74,6 +85,8 @@ impl Journal {
     pub(super) fn new(arbiter: &Path) -> Self {
         Self {
             arbiter: arbiter.into(),
+            route_state_ready: false,
+            routes: None,
             intent: None,
             applying: None,
             applied: None,
@@ -145,18 +158,26 @@ impl<P: Peers> Node<P> {
         }
     }
     fn save(&mut self, change: impl FnOnce(&mut Journal)) -> Result<()> {
-        let mut next = self.log.clone();
+        Self::persist(&self.replica, &mut self.log, &mut self.fault, change)
+    }
+    fn persist(
+        shared: &Shared,
+        log: &mut Journal,
+        fault: &mut Option<String>,
+        change: impl FnOnce(&mut Journal),
+    ) -> Result<()> {
+        let mut next = log.clone();
         change(&mut next);
-        let mut replica = lock(&self.replica)?;
+        let mut replica = lock(shared)?;
         let store = replica.store();
-        // 即使替换后目录同步失败也不能沿用旧内存继续工作。
+        // 替换后的持久性未知时冻结本进程，不用旧内存推断内核管理权。
         if let Err(e) = store.save_ha(HaSnapshot::Node, &next) {
-            self.fault = Some("node journal durability unknown; restart required".into());
+            *fault = Some("node journal durability unknown; restart required".into());
             return Err(e.into_io());
         }
-        self.log = store
+        *log = store
             .read_ha(HaSnapshot::Node)
-            .inspect_err(|_| self.fault = Some("node journal readback failed".into()))?;
+            .inspect_err(|_| *fault = Some("node journal readback failed".into()))?;
         Ok(())
     }
     fn intent(&mut self, id: &str, c: Command) -> Result<()> {
@@ -220,29 +241,86 @@ impl<P: Peers> Node<P> {
         }
         Ok(())
     }
-    /// 第五项支持无路由的配置正文；真实受管条目需要第六项的内核执行器。
-    fn usable(bytes: &[u8]) -> Result<()> {
-        if !ConfigImage::decode(bytes)?.managed.is_empty() {
-            return Err(err("HA route executor not ready"));
+    fn readback(&self, id: ImageRef) -> Result<()> {
+        if let Some(r) = &self.log.routes {
+            let replica = lock(&self.replica)?;
+            let image = ConfigImage::decode(replica.image(id)?)?;
+            routes::verify(r, id.version, &image.managed)?;
         }
         Ok(())
     }
-    fn apply(&mut self, id: ImageRef) -> Result<()> {
-        let bytes = lock(&self.replica)?.image(id)?.to_vec();
-        Self::usable(&bytes)?;
-        if self.log.applied == Some(id) && self.log.applying.is_none() {
+    /// 根据本任期的决定写入。在管理进程离线到期路径中，独占接线证明替代在线仲裁采样。
+    fn apply(&mut self, id: ImageRef, d: &Decision, gate: &dyn Gate, offline: bool) -> Result<()> {
+        let image = ConfigImage::decode(lock(&self.replica)?.image(id)?)?;
+        let primary = d.role.owner.as_ref() == Some(&self.name);
+        let pending = primary && !offline && Self::pending(d).is_some();
+        if self.log.applied == Some(id)
+            && self.log.applying.is_none()
+            && self.log.routes.as_ref().is_none_or(|r| {
+                (pending || r.journal.is_none())
+                    && routes::verify(r, id.version, &image.managed).is_ok()
+            })
+        {
             return Ok(());
         }
-        self.save(|s| s.applying = Some(id))?;
-        // 本阶段无内核路由变更，持久指针选择已按摘要回读的完整配置正文。
+        if self.log.applying != Some(id) {
+            self.save(|s| s.applying = Some(id))?;
+        }
+        if let Some(mut records) = self.log.routes.clone() {
+            let early = self.bounds.map(|b| b.early);
+            let io = &mut self.io;
+            let permit = || {
+                if offline {
+                    return if gate.connected()? {
+                        Ok(())
+                    } else {
+                        Err(err("exclusive offline role lost"))
+                    };
+                }
+                let sent = Instant::now();
+                let actual = io.decide(Command::Tick)?;
+                let active = primary && Self::pending(&actual).is_some();
+                let target = if primary {
+                    Self::target(&actual)
+                } else {
+                    actual.confirmed
+                };
+                if actual.role != d.role || target != id || active != pending {
+                    return Err(err("HA target or role changed before kernel write"));
+                }
+                if pending
+                    && (early.is_none_or(|t| Instant::now() >= t)
+                        || actual
+                            .remaining_ms
+                            .map(|ms| Bounds::sample(sent, Instant::now(), ms))
+                            .transpose()?
+                            .is_none_or(|b| Instant::now() >= b.early))
+                {
+                    return Err(err("candidate expired before kernel write"));
+                }
+                Ok(())
+            };
+            routes::converge(
+                &mut records,
+                id.version,
+                &image.managed,
+                pending,
+                |r| {
+                    Self::persist(&self.replica, &mut self.log, &mut self.fault, |s| {
+                        s.routes = Some(r.clone())
+                    })
+                },
+                permit,
+            )?;
+        } else if !image.managed.is_empty() {
+            return Err(err("missing local route ownership journal"));
+        }
         self.save(|s| {
             s.history.insert(id.version, id.digest);
             s.applied = Some(id);
             s.applying = None
         })?;
-        if self.log.applied != Some(id) || digest(lock(&self.replica)?.image(id)?) != id.digest {
-            return Err(err("applied image readback mismatch"));
-        }
+        self.readback(id)?;
         Ok(())
     }
     fn reconcile(&mut self, d: &Decision) -> Result<()> {
@@ -261,6 +339,7 @@ impl<P: Peers> Node<P> {
             && self.log.applying.is_none()
             && early.is_none_or(|e| Instant::now() < e)
             && gate.active(early.map(|_| id.version))?
+            && self.readback(id).is_ok()
         {
             return Ok(());
         }
@@ -270,7 +349,7 @@ impl<P: Peers> Node<P> {
             gate.prepare(d.role.term, id.version, end)?;
         }
         self.check(&d.role, id, early.is_some())?;
-        self.apply(id)?;
+        self.apply(id, d, &*gate, false)?;
         self.check(&d.role, id, early.is_some())?;
         let end = early.map(|e| e.min(self.bounds.unwrap().early));
         // 若期间仲裁时钟收紧，必须重新核验现有内核元素。
@@ -338,7 +417,7 @@ impl<P: Peers> Node<P> {
             && self.log.intent.is_none()
             && self.log.applying.is_none()
         {
-            self.apply(d.confirmed)?;
+            self.apply(d.confirmed, &d, &*gate, true)?;
             gate.release(d.role.term, None)?;
             self.open = Some((d.role.term, d.confirmed, None));
         }
@@ -362,13 +441,36 @@ impl<P: Peers> Node<P> {
         };
         if d.role.owner.as_ref() != Some(&self.name) {
             self.open = None;
-            if self.log.applied.is_some() && self.log.applying.is_none() {
-                self.save(|s| s.applied = None)?;
+            // 已有候选仍待仲裁时，旧主不抢先撤下它。隔离端口和内核许可独立生效。
+            if Self::pending(&d).is_some_and(|r| {
+                self.log
+                    .routes
+                    .as_ref()
+                    .and_then(|s| s.journal.as_ref())
+                    .is_some_and(|j| j.version == r.ticket.candidate.version)
+            }) {
+                return Ok(());
+            }
+            if self.log.applied != Some(d.confirmed)
+                || self.log.applying.is_some()
+                || self.readback(d.confirmed).is_err()
+                || self
+                    .log
+                    .routes
+                    .as_ref()
+                    .is_some_and(|r| r.journal.is_some())
+            {
+                let gate = self.io.standby_gate()?;
+                let now = self.sample()?;
+                if now.role != d.role || now.confirmed != d.confirmed {
+                    return Err(err("standby target changed"));
+                }
+                gate.close()?;
+                self.apply(d.confirmed, &d, &*gate, false)?;
             }
             return self.finish_stage();
         }
-        let applying_new_target =
-            self.log.applied != Some(Self::target(&d)) || self.log.applying.is_some();
+        let applying_new_target = self.log.applied != Some(Self::target(&d));
         if matches!(
             self.log.intent.as_ref().map(|i| &i.command),
             Some(Command::Cancel { .. })
@@ -455,6 +557,8 @@ impl<P: Peers> Node<P> {
             "pending_id":pending.map(|r|r.ticket.candidate.version),"deadline_ms":pending.map(|r|r.ticket.deadline_ms),
             "decision":d.map(|d|d.record.as_ref().map_or(Phase::Confirmed,|r|r.phase)),"applying":self.log.applying.map(|i|i.version),
             "gate":if self.open.is_some_and(|(_,_,e)|e.is_none_or(|e|Instant::now()<e)){"open"}else{"closed"},
+            "route_phase":self.log.routes.as_ref().and_then(|r|r.journal.as_ref()).map(|j|j.phase),
+            "route_conflicts":self.log.routes.iter().flat_map(|r|r.journal.iter()).flat_map(|j|j.changes.iter().filter_map(|c|c.conflict.as_ref())).collect::<Vec<_>>(),
             "conflicts":self.fault.as_ref().or(self.last_error.as_ref()).into_iter().collect::<Vec<_>>(),"unresolved_request":self.log.intent.as_ref().map(|op|&op.id)})
     }
     fn request_view(&self, id: &str, record: Option<&Record>, outcome: &str) -> Value {
@@ -506,6 +610,7 @@ impl<P: Peers> Node<P> {
         {
             return Err(unknown("role, decision or applied version changed"));
         }
+        self.readback(t.candidate).map_err(unknown)?;
         let gate = self.io.gate(role.term).map_err(unknown)?;
         let deadline = d
             .remaining_ms
@@ -530,9 +635,6 @@ impl<P: Peers> Node<P> {
         if self.log.confirmations.contains_key(id) {
             return Err(err("request parameters differ"));
         }
-        if config.contains_key("routes") {
-            return Err(err("HA route executor not ready"));
-        }
         let ms = seconds
             .checked_mul(1000)
             .filter(|v| *v > 0)
@@ -545,14 +647,18 @@ impl<P: Peers> Node<P> {
         if wall.as_millis() + u128::from(ms) > u128::from(u64::MAX) {
             return Err(err("confirmation deadline overflow"));
         }
-        let bytes = ConfigImage::encode(&config, &[])?;
+
         self.tick()?;
         let d = self.current.clone().unwrap();
         self.owner(&d)?;
         if let Some(r) = self.probe(id)?.record {
-            if r.ticket.request != id
-                || r.ticket.candidate.digest != digest(&bytes)
-                || r.ticket.seconds != seconds
+            if r.ticket.request != id || r.ticket.seconds != seconds {
+                return Err(err("request parameters differ"));
+            }
+            // 重试只比对原候选的配置字段，绝不在新的已确认基线上重新解释缺省 routes。
+            if let Ok(bytes) = lock(&self.replica)?.image(r.ticket.candidate)
+                && serde_json::to_vec(&ConfigImage::decode(bytes)?.config)?
+                    != serde_json::to_vec(&config)?
             {
                 return Err(err("request parameters differ"));
             }
@@ -575,7 +681,12 @@ impl<P: Peers> Node<P> {
             return Err(err("another transaction is unresolved"));
         }
         let base = lock(&self.replica)?.image(d.confirmed)?.to_vec();
-        Self::usable(&base)?;
+        let baseline = ConfigImage::decode(&base)?;
+        let want = desired(&config, &baseline.managed)?;
+        if let Some(r) = &self.log.routes {
+            routes::preflight(r, &baseline.managed, &want)?;
+        }
+        let bytes = ConfigImage::encode(&config, &want)?;
         let register = Command::Register {
             caller: d.role.clone(),
             request: id.into(),
@@ -669,6 +780,7 @@ impl<P: Peers> Node<P> {
         self.check(&d.role, r.ticket.candidate, true)?;
         {
             let gate = self.io.gate(d.role.term)?;
+            self.readback(r.ticket.candidate)?;
             if !gate.connected()?
                 || !gate.active(Some(version))?
                 || self.bounds.is_none_or(|b| Instant::now() >= b.early)

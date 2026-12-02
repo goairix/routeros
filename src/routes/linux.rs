@@ -77,9 +77,10 @@ pub fn matches(row: &Value, r: &Route) -> bool {
         && (row.get("type").is_none() || row["type"] == "unicast" || num(&row["type"]) == Some(1))
         && row["dev"].as_str() == Some(&r.dev)
         && row["gateway"].as_str() == r.via.map(|v| v.to_string()).as_deref()
-        && row
-            .get("flags")
-            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+        && row.get("flags").is_none_or(|v| {
+            v.as_array()
+                .is_some_and(|flags| flags.iter().all(|f| f == "linkdown"))
+        })
         && row
             .get("pref")
             .is_none_or(|v| v == "medium" || num(v) == Some(0))
@@ -138,6 +139,17 @@ impl Backend for Linux {
         .collect())
     }
     fn change(&self, i: &Installed, add: bool) -> Result<()> {
+        self.change_checked(i, add, || Ok(()))
+    }
+}
+impl Linux {
+    /// 路由与出口身份核验后、发出内核写入前，再检查 HA 任期和时间预算。
+    pub(crate) fn change_checked(
+        &self,
+        i: &Installed,
+        add: bool,
+        permit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let r = &i.route;
         if self.identify(r)? != *i {
             return Err(Error::other("interface identity changed"));
@@ -170,6 +182,7 @@ impl Backend for Linux {
         if let Some(v) = via.as_deref() {
             args.extend(["via", v])
         }
+        permit()?;
         ip(&args)?;
         Ok(())
     }
