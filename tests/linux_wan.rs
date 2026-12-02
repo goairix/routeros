@@ -13,7 +13,7 @@ fn wan_probe_sample() {
         return;
     };
     let path: Path = serde_json::from_str(&raw).unwrap();
-    let result = Round::start(&path, 1, 3, Instant::now());
+    let result = Round::start(&path, usize::from(path.dev == "wan2"), 1, 3, Instant::now());
     let expected = std::env::var("WAN_EXPECT").unwrap();
     if expected == "bind-error" {
         assert!(result.is_err());

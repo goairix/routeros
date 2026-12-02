@@ -124,11 +124,9 @@ impl Runtime {
                         match probe.poll(now) {
                             Ok(Some(replies)) => {
                                 let before = sample.monitor.health;
-                                sample.monitor.finish(
-                                    self.generation,
-                                    self.round - u64::from(due),
-                                    replies,
-                                );
+                                sample
+                                    .monitor
+                                    .finish(self.generation, probe.number, replies);
                                 if before != sample.monitor.health {
                                     sample.changed_ms = std::time::SystemTime::now()
                                         .duration_since(std::time::UNIX_EPOCH)
@@ -146,7 +144,8 @@ impl Runtime {
                         }
                     }
                     if due {
-                        match super::probe::Round::start(path, self.generation, self.round, now) {
+                        match super::probe::Round::start(path, i, self.generation, self.round, now)
+                        {
                             Ok(r) => {
                                 sample.probe = Some(r);
                                 sample.usable = true;

@@ -38,6 +38,10 @@ def verify(binary, node, flow, procs):
     base=config("failover","A",20)
     cli("confirm",str(base))
     wait(lambda:all(all(x["observation"]["monitor"]["health"]=="healthy" for x in f["lines"]) for f in readings()))
+    # B's remote targets remain healthy even when only its managed table has a default.
+    subprocess.run(["ip","route","del","default","via","10.9.2.2","dev","wan2"],check=True)
+    time.sleep(3.5)
+    assert all(x["observation"]["monitor"]["health"]=="healthy" for x in readings()[0]["lines"])
     assert flow(4,"tcp",42301)=="1x"
     assert flow(6,"udp",42301)=="1x"
     loss(1,True)

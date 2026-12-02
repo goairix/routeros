@@ -31,7 +31,7 @@ fn checked(code: libc::c_int) -> Result<()> {
 }
 
 impl Echo {
-    fn open(path: &Path, target: IpAddr, token: [u8; 16], seq: [u8; 2]) -> Result<Self> {
+    fn open(path: &Path, target: IpAddr, token: [u8; 16], seq: [u8; 2], mark: u32) -> Result<Self> {
         let dev = CString::new(path.dev.as_str())?;
         let v4 = target.is_ipv4();
         let af = if v4 { libc::AF_INET } else { libc::AF_INET6 };
@@ -57,6 +57,16 @@ impl Echo {
                 libc::SO_BINDTODEVICE,
                 dev.as_ptr().cast(),
                 dev.as_bytes_with_nul().len() as _,
+            )
+        })?;
+        // 线路可能只有自己的策略表有默认路由。设备绑定仍约束更高优先级的外部规则。
+        checked(unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                (&mark as *const u32).cast(),
+                mem::size_of_val(&mark) as _,
             )
         })?;
         let idx = unsafe { libc::if_nametoindex(dev.as_ptr()) };
@@ -154,25 +164,34 @@ impl Echo {
 
 /// 轮次唯一标识随请求回显，避免同一五元组复用后接受前一轮的数据。
 pub struct Round {
+    pub(crate) number: u64,
     sockets: Vec<Echo>,
     replies: [bool; 3],
     deadline: Instant,
 }
 impl Round {
-    pub fn start(path: &Path, generation: u64, round: u64, now: Instant) -> Result<Self> {
+    pub fn start(
+        path: &Path,
+        slot: usize,
+        generation: u64,
+        round: u64,
+        now: Instant,
+    ) -> Result<Self> {
         path.validate(path.source.is_ipv4())?;
+        let mark = super::linux::line_mark(slot)?;
         let mut token = [0; 16];
         token[..8].copy_from_slice(&generation.to_be_bytes());
         token[8..].copy_from_slice(&round.to_be_bytes());
         let sockets = path
             .targets
             .iter()
-            .map(|t| Echo::open(path, *t, token, (round as u16).to_be_bytes()))
+            .map(|t| Echo::open(path, *t, token, (round as u16).to_be_bytes(), mark))
             .collect::<Result<_>>()
             .map_err(|e| {
                 Error::other(format!("WAN probe {} via {}: {e}", path.source, path.dev))
             })?;
         Ok(Self {
+            number: round,
             sockets,
             replies: [false; 3],
             deadline: now + DEADLINE,

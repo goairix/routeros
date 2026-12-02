@@ -18,6 +18,15 @@ const TABLE: u32 = 18901;
 const PRIORITY: u32 = 32760;
 const NAME: &str = "routeros_wan";
 
+/// 业务连接与本机探测共享同一条线路的策略表。
+pub(crate) fn line_mark(slot: usize) -> Result<u32> {
+    match slot {
+        0 => Ok(1 << 24),
+        1 => Ok(2 << 24),
+        _ => Err(invalid("unknown WAN slot")),
+    }
+}
+
 /// 内核意图不含命令文本，磁盘数据每次生成命令前需重新验证。
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -234,7 +243,7 @@ fn entries(plane: &Plane) -> Entries {
         rule(1, CHECK, "unreachable", json!({"action":"7"}));
         for i in 0..2 {
             let table = TABLE + i;
-            let mark = (i + 1) << 24;
+            let mark = line_mark(i as usize).expect("two line slots");
             rule(
                 2 + 2 * i,
                 mark,
