@@ -37,6 +37,31 @@ pub struct Instance {
     pub interfaces: Vec<Interface>,
 }
 
+impl Instance {
+    /// 配置入口和磁盘恢复共用接口参数校验，受管接口按名称唯一排序。
+    fn normalize(&mut self) -> Result<()> {
+        if self.router_id.is_unspecified() {
+            return Err(Error::other("OSPF router ID must be nonzero"));
+        }
+        self.interfaces.sort_by(|a, b| a.dev.cmp(&b.dev));
+        for i in &self.interfaces {
+            validate_device(&i.dev)?;
+            if !i
+                .dev
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+                || !i.area.is_unspecified()
+            {
+                return Err(Error::other("invalid OSPF interface or non-backbone area"));
+            }
+        }
+        if self.interfaces.windows(2).any(|p| p[0].dev == p[1].dev) {
+            return Err(Error::other("duplicate OSPF interface"));
+        }
+        Ok(())
+    }
+}
+
 pub type Nodes = BTreeMap<String, BTreeMap<Family, Instance>>;
 
 #[derive(Deserialize)]
@@ -76,26 +101,7 @@ pub fn desired(config: &Config, owned: &Nodes, members: &[&str]) -> Result<Nodes
                         entry.remove(&family);
                     }
                     Change::Set(mut instance) => {
-                        if instance.router_id.is_unspecified() {
-                            return Err(Error::other("OSPF router ID must be nonzero"));
-                        }
-                        instance.interfaces.sort_by(|a, b| a.dev.cmp(&b.dev));
-                        for i in &instance.interfaces {
-                            validate_device(&i.dev)?;
-                            if !i
-                                .dev
-                                .bytes()
-                                .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
-                                || !i.area.is_unspecified()
-                            {
-                                return Err(Error::other(
-                                    "invalid OSPF interface or non-backbone area",
-                                ));
-                            }
-                        }
-                        if instance.interfaces.windows(2).any(|p| p[0].dev == p[1].dev) {
-                            return Err(Error::other("duplicate OSPF interface"));
-                        }
+                        instance.normalize()?;
                         entry.insert(family, instance);
                     }
                 }

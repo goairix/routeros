@@ -169,7 +169,96 @@ def transaction(root, stack):
         "ospfd", "configure terminal", "router ospf", "ospf router-id 192.0.2.77", "end"
     )
     assert r.commit(c, check=False).returncode
+    assert r.cli("route", "reconcile", check=False).returncode
+    assert "ospfd" in json.loads(r.cli("status").stdout)["ospf_error"]
     assert "router-id 192.0.2.77" in r.running("ospfd")
+
+
+def partial_failure(root, stack):
+    """从持久回执选择故障点，验证第二协议离线和管理进程中断两条补偿路径。"""
+    r = Router(root, "a", stack)
+    devices = []
+    addresses = []
+    for n in range(12):
+        dev = f"svc{n}"
+        r.ip("link", "add", dev, "type", "dummy")
+        r.ip("link", "set", dev, "up")
+        devices.append((dev, True))
+        addresses.append({"dev": dev, "cidr": f"10.67.{n}.1/24"})
+    r.start()
+    c = config("192.0.2.1", devices)
+    c["protocols"]["nodes"]["local"]["ospfv3"]["interfaces"] = []
+    c["interface_addresses"] = {
+        "format": 1,
+        "nodes": {"local": addresses},
+        "virtual": [],
+    }
+    path = r.root / "mixed.json"
+    path.write_text(json.dumps(c))
+    for terminate_manager in (False, True):
+        child = subprocess.Popen(
+            [
+                CLI,
+                "--state-dir",
+                r.state,
+                "commit",
+                "--file",
+                path,
+                "--confirm-within",
+                "30s",
+            ],
+            stderr=subprocess.PIPE,
+        )
+        stack.callback(stop, child)
+        end = time.monotonic() + 12
+        while True:
+            current = r.state / "state.json"
+            records = (
+                json.loads(current.read_text()).get("routes")
+                if current.exists()
+                else None
+            )
+            journal = ((records or {}).get("ospf") or {}).get("journal")
+            if journal and journal["progress"]["ospf"]["cursor"] >= 2:
+                assert journal["progress"]["ospfv3"]["cursor"] == 0
+                break
+            assert child.poll() is None, child.stderr.read()
+            assert time.monotonic() < end
+            time.sleep(0.001)
+        stop(r.processes["routeros" if terminate_manager else "ospf6d"])
+        _, error = child.communicate(timeout=15)
+        assert child.returncode, error
+        if terminate_manager:
+            r.serve()
+        else:
+            assert b"rollback complete:" in error, error
+            assert "router-id" not in r.running("ospfd")
+            # 如果第二个守护进程在发送之后、回读之前退出，这一项应等待回读，IPv4 已独立恢复。
+            partial = json.loads(r.cli("status").stdout)
+            if partial["pending_id"] is not None:
+                assert partial["route_phase"] == "conflict", partial
+            r.daemon("ospf6d")
+            r.cli("route", "reconcile")
+        assert json.loads(r.cli("status").stdout)["pending_id"] is None
+        assert "router-id" not in r.running("ospfd")
+        assert "router-id" not in r.running("ospf6d")
+        assert all(
+            a["cidr"].split("/")[0]
+            not in r.ip("-4", "addr", "show", "dev", a["dev"]).stdout
+            for a in addresses
+        )
+
+    # 另一个命名空间的真实 FRR 也不得接收本节点候选。
+    foreign = Router(root, "foreign", stack)
+    foreign.daemon("zebra")
+    foreign.daemon("ospfd")
+    stop(r.processes["routeros"])
+    r.env["ROUTEROS_FRR_DIR"] = str(foreign.frr)
+    r.serve()
+    c = config("192.0.2.88", [])
+    del c["protocols"]["nodes"]["local"]["ospfv3"]
+    assert r.commit(c, check=False).returncode
+    assert "router-id" not in foreign.running("ospfd")
 
 
 def forwarding(root, stack):
@@ -227,6 +316,15 @@ def forwarding(root, stack):
                 "lan0",
             )
         r.start()
+        version = r.vty("ospfd", "show version").stdout.splitlines()[0]
+        assert "8.4.4" in version, version
+        initial = {f: json.loads(r.ip(f, "-j", "route").stdout) for f in ("-4", "-6")}
+        assert all(
+            row.get("protocol") != "ospf" for rows in initial.values() for row in rows
+        )
+        for engine in ("ospfd", "ospf6d"):
+            assert "router-id" not in r.running(engine)
+        print(r.ns, version, "initial routes", json.dumps(initial), flush=True)
         r.ip("route", "add", "blackhole", "198.18.71.0/24", "metric", "71")
     for n, r in enumerate((a, b), 1):
         # 等待链路本地地址完成 DAD，避免把尚未就绪的接口作为有效输入。
@@ -312,6 +410,9 @@ def forwarding(root, stack):
     b.commit(change, 15)
     wait(lambda: not learned(1, a, "ospfv3"))
     assert learned(1, a, "ospf")
+    run(
+        "ip", "netns", "exec", clients[0], "ping", "-c", "1", "-W", "1", dest(1, "ospf")
+    )
     wait(lambda: learned(1, a, "ospfv3"), 35)
     run(
         "ip",

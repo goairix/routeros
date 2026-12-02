@@ -184,7 +184,35 @@ impl Binding {
         if p.symlink_metadata()?.file_type().is_symlink() {
             return Err(Error::other("unexpected FRR socket symlink"));
         }
-        let mut s = Session(UnixStream::connect(&p)?);
+        let mut s = Session::connect(&p)
+            .map_err(|e| Error::other(format!("{} management socket: {e}", f.daemon())))?;
+        #[cfg(target_os = "linux")]
+        {
+            // 文件系统 socket 跨网络命名空间可连接；本机 UNIX 监听表才能证明绑定的端点在本节点可见。
+            // 读取线程自己的网络表，无需读取其他 UID 的 /proc/<pid>/ns 或授予 ptrace 能力。
+            let table = std::fs::read("/proc/thread-self/net/unix")?;
+            let listening = table.split(|b| *b == b'\n').any(|line| {
+                let Some(header) = line
+                    .strip_suffix(p.as_os_str().as_encoded_bytes())
+                    .and_then(|h| h.strip_suffix(b" "))
+                else {
+                    return false;
+                };
+                let mut fields = header
+                    .split(|b| b.is_ascii_whitespace())
+                    .filter(|s| !s.is_empty());
+                fields.nth(3) == Some(b"00010000")
+                    && fields.next() == Some(b"0001")
+                    && fields.next() == Some(b"01")
+                    && fields.count() == 1
+            });
+            if !listening {
+                return Err(Error::other(format!(
+                    "{} is not listening in the local network namespace",
+                    f.daemon()
+                )));
+            }
+        }
         s.cmd("enable")?;
         Ok(s)
     }
@@ -239,6 +267,75 @@ impl Binding {
 /// FRR VTY 帧由命令后的 NUL 和回复末尾的三个 NUL 加状态字节定界。
 struct Session(UnixStream);
 impl Session {
+    #[cfg(not(target_os = "linux"))]
+    fn connect(path: &Path) -> Result<Self> {
+        UnixStream::connect(path).map(Self)
+    }
+
+    /// Linux 的 Unix 流监听队列满时阻塞 connect；非阻塞建连让协调器及时处理截止时间。
+    #[cfg(target_os = "linux")]
+    fn connect(path: &Path) -> Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let bytes = path.as_os_str().as_encoded_bytes();
+        // sockaddr_un 的剩余部分置零，内核接收的长度包括路径后的 NUL。
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        if bytes.len() >= addr.sun_path.len() {
+            return Err(Error::other("FRR socket path too long"));
+        }
+        addr.sun_family = libc::AF_UNIX as _;
+        for (dst, &src) in addr.sun_path.iter_mut().zip(bytes) {
+            *dst = src as _;
+        }
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        if fd < 0 {
+            return Err(Error::last_os_error());
+        }
+        // 从本行起由 UnixStream 负责关闭这个新描述符，包括连接失败的分支。
+        let stream = unsafe { UnixStream::from_raw_fd(fd) };
+        let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+        if unsafe {
+            libc::connect(
+                stream.as_raw_fd(),
+                (&addr as *const libc::sockaddr_un).cast(),
+                len as _,
+            )
+        } != 0
+        {
+            return Err(Error::last_os_error());
+        }
+        stream.set_nonblocking(false)?;
+        Ok(Self(stream))
+    }
+    #[cfg(target_os = "linux")]
+    fn peer_pid(&self) -> Result<libc::pid_t> {
+        use std::os::fd::AsRawFd;
+        let mut peer = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = std::mem::size_of_val(&peer) as libc::socklen_t;
+        // 内核为已连接的 Unix socket 返回固定大小的 peer credentials。
+        if unsafe {
+            libc::getsockopt(
+                self.0.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut peer as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        } != 0
+        {
+            return Err(Error::last_os_error());
+        }
+        Ok(peer.pid)
+    }
     fn cmd(&mut self, command: &str) -> Result<String> {
         if command.contains(['\0', '\r', '\n']) {
             return Err(Error::other("invalid FRR command argument"));
@@ -314,34 +411,15 @@ impl Binding {
     /// 从已连接套接字核实对端进程，启动周期、PID 与启动时刻共同标识一次 FRR 运行。
     #[cfg(target_os = "linux")]
     pub fn generation(&self, f: Family) -> Result<String> {
-        use std::os::fd::AsRawFd;
         let session = self.session(f)?;
-        let mut peer = libc::ucred {
-            pid: 0,
-            uid: 0,
-            gid: 0,
-        };
-        let mut len = std::mem::size_of_val(&peer) as libc::socklen_t;
-        // 内核为已连接的 Unix socket 返回固定大小的 peer credentials。
-        if unsafe {
-            libc::getsockopt(
-                session.0.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&mut peer as *mut libc::ucred).cast(),
-                &mut len,
-            )
-        } != 0
-        {
-            return Err(Error::last_os_error());
-        }
-        let stat = std::fs::read_to_string(format!("/proc/{}/stat", peer.pid))?;
+        let pid = session.peer_pid()?;
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
         let ticks = stat
             .rsplit_once(')')
             .and_then(|(_, s)| s.split_whitespace().nth(19))
             .ok_or_else(|| Error::other("missing FRR process start time"))?;
         let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
-        Ok(format!("{}:{}:{ticks}", boot.trim(), peer.pid))
+        Ok(format!("{}:{pid}:{ticks}", boot.trim()))
     }
     #[cfg(not(target_os = "linux"))]
     pub fn generation(&self, _: Family) -> Result<String> {

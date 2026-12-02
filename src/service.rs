@@ -932,6 +932,16 @@ impl Manager {
                     self.route_error = Some(e.to_string());
                     return Ok(Reply::Err(e.to_string()));
                 }
+                let pending = self.state.pending.is_some();
+                if self.state.routes.as_ref().is_some_and(|r| r.ospf.is_some()) {
+                    let checked = self
+                        .refresh_ospf(pending)?
+                        .and_then(|()| protocols::verify(self.state.routes.as_ref().unwrap()));
+                    self.ospf_error = checked.as_ref().err().map(ToString::to_string);
+                    if let Err(e) = checked {
+                        return Ok(Reply::Err(e.to_string()));
+                    }
+                }
                 self.route_error = None;
                 if self.budget.is_none()
                     && let Some(p) = &self.state.pending
@@ -1159,7 +1169,11 @@ pub fn serve(dir: &Path) -> Result<()> {
                 .and_then(|r| r.journal.as_ref())
                 .is_some_and(|j| j.phase == Phase::Pending);
             if pending || manager.state.pending.is_none() {
-                manager.ospf_error = manager.refresh_ospf(pending)?.err().map(|e| e.to_string());
+                manager.ospf_error = manager
+                    .refresh_ospf(pending)?
+                    .and_then(|()| protocols::verify(manager.state.routes.as_ref().unwrap()))
+                    .err()
+                    .map(|e| e.to_string());
             }
             next_ospf = Instant::now() + Duration::from_secs(1);
         }

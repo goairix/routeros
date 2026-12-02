@@ -12,6 +12,11 @@ fn ospf_transaction() {
 fn ospf_forwarding() {
     run("forwarding");
 }
+#[test]
+#[ignore = "requires isolated Linux networking and FRRouting 8.4.4"]
+fn ospf_partial_failure() {
+    run("partial_failure");
+}
 fn run(case: &str) {
     let status = Command::new("unshare")
         .args([

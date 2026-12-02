@@ -3,6 +3,15 @@
 mod tests {
     use super::*;
     #[test]
+    fn ospf_recovery_rejects_corrupt_interface_receipt() {
+        let p: Records = serde_json::from_value(serde_json::json!({
+            "binding":{"dir":"/run/frr","device":1,"inode":1},
+            "owned":{"ospf":{"router_id":"192.0.2.1","interfaces":[{"dev":"bad interface","area":"0.0.0.0"}]}},
+            "journal":null
+        })).unwrap();
+        assert!(p.validate().is_err());
+    }
+    #[test]
     fn ospf_recovery_rejects_invalid_cursor() {
         let p = Progress {
             cursor: 1,
@@ -323,6 +332,44 @@ mod recovery_cases {
 }
 
 impl Records {
+    /// 磁盘记录须能重建合法的逐步操作序列；损坏的目标或游标不能授权写入 FRR。
+    pub(crate) fn validate(&self) -> Result<()> {
+        fn instances(items: &Instances) -> Result<()> {
+            for instance in items.values() {
+                let mut sorted = instance.clone();
+                sorted.normalize()?;
+                if sorted != *instance {
+                    return Err(Error::other("non-canonical OSPF receipt"));
+                }
+            }
+            Ok(())
+        }
+        fn journal(j: &Journal, base: &Instances) -> Result<()> {
+            instances(&j.desired)?;
+            let all = families(base, &j.desired);
+            if all.iter().ne(j.progress.keys()) {
+                return Err(Error::other("invalid OSPF journal families"));
+            }
+            for (&family, progress) in &j.progress {
+                let count = Running::target(base.get(&family))
+                    .delta(&Running::target(j.desired.get(&family)))
+                    .len();
+                progress.validate(count)?;
+            }
+            Ok(())
+        }
+        instances(&self.owned)?;
+        if let Some(j) = &self.journal {
+            journal(j, &self.owned)?;
+        }
+        if let Some((family, stamp, j)) = &self.replay {
+            if stamp.is_empty() || j.desired.len() != 1 || !j.desired.contains_key(family) {
+                return Err(Error::other("invalid OSPF replay"));
+            }
+            journal(j, &Instances::new())?;
+        }
+        Ok(())
+    }
     /// 部署必须显式绑定绝对路径，管理操作始终验证原目录身份。
     pub fn bound(existing: Option<&Self>) -> Result<Self> {
         let path = std::env::var_os("ROUTEROS_FRR_DIR")

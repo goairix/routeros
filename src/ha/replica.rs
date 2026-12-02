@@ -264,7 +264,20 @@ impl Replica {
                 return Err(Error::other("stale replica ticket"));
             }
             let image = Image::new(t.candidate, candidate)?;
-            ConfigImage::decode(candidate)?.validate_members(&self.state.node, &self.state.peer)?;
+            let candidate = ConfigImage::decode(candidate)?;
+            candidate.validate_members(&self.state.node, &self.state.peer)?;
+            let base = ConfigImage::decode(baseline)?;
+            // 原始正文可能带有历史字段，只有改变受管集合时才接受可由显式补丁推导的授权。
+            if base.protocols != candidate.protocols
+                && (!candidate.config.contains_key("protocols")
+                    || base.resolve_protocols(
+                        &candidate.config,
+                        true,
+                        &[&self.state.node, &self.state.peer],
+                    )? != candidate.protocols)
+            {
+                return Err(Error::other("OSPF image differs from submitted intent"));
+            }
             let mut next = self.state.clone();
             next.term = t.origin.term;
             next.high_water = t.candidate.version;

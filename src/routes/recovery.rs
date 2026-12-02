@@ -33,6 +33,9 @@ impl Records {
             }
             Ok(())
         }
+        if let Some(p) = &self.ospf {
+            p.validate()?;
+        }
         if let Some(a) = &self.addresses {
             a.validate()?;
         }
