@@ -11,6 +11,8 @@ import time
 from gate_lab import CASE, CLI, run
 from messages import decision, exchange, intercept, replay
 from route_lab import BOTH, V4, V6, Monitor, Routers, seed_owned, wait
+# 场景入口由文件末尾按 Cargo 测试名查找。
+from warm_neighbors import warm_neighbor_forwarding_after_takeover  # noqa: F401
 
 
 def seed(lab):

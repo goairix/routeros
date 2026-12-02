@@ -16,6 +16,7 @@ macro_rules! cluster_cases {
 
 cluster_cases!(
     address_plan_selects_node_and_virtual,
+    warm_neighbor_forwarding_after_takeover,
     shared_addresses_follow_fenced_owner,
     shared_addresses_expire_after_takeover,
     withdrawn_vip_cannot_reappear_on_rejoin,
