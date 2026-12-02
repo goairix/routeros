@@ -121,21 +121,14 @@ pub(super) fn serve(dir: &Path, cfg: Config, store: Store, seed: Checkpoint) -> 
             if !fencer.online(i, &topology)? {
                 fencer.fence(1 - i, &topology)?;
                 let gate = fencer.park(i, &topology)?;
+                protect_sessions(&gate, &cfg, &ids, &node)?;
                 fencer.reconnect(i, &topology, &gate, Some(prior.role.term))?;
             }
             return status(&authority);
         }
         let parked = fencer.park(i, &topology)?;
         {
-            let mut vips = std::collections::BTreeSet::new();
-            for (idx, n) in cfg.nodes.iter().enumerate() {
-                vips.extend(super::super::replica::Replica::virtual_ips(
-                    &n.dir,
-                    &cfg.cluster,
-                    &n.id,
-                    &ids[1 - idx],
-                )?);
-            }
+            let vips = protect_sessions(&parked, &cfg, &ids, &node)?;
             if !vips.is_empty() {
                 Store::read_at::<crate::ha::node::Journal>(&cfg.nodes[i].dir, Kind::Node)?
                     .check_rejoin(&vips)?;
@@ -173,6 +166,32 @@ pub(super) fn serve(dir: &Path, cfg: Config, store: Store, seed: Checkpoint) -> 
         }
         status(&authority)
     })
+}
+
+/// 复接前读取两份副本的基线和候选，用内核已有规则补齐上一轮尚未清理的对端。
+fn protect_sessions(
+    gate: &crate::ha::gate::ForwardGate,
+    cfg: &Config,
+    ids: &[String; 2],
+    node: &str,
+) -> Result<std::collections::BTreeSet<std::net::IpAddr>> {
+    let (mut peers, _) = gate.session_state()?;
+    let mut vips = std::collections::BTreeSet::new();
+    for (idx, n) in cfg.nodes.iter().enumerate() {
+        let (addrs, neighbors) = super::super::replica::Replica::reconnect_addresses(
+            &n.dir,
+            &cfg.cluster,
+            &n.id,
+            &ids[1 - idx],
+            node,
+        )?;
+        vips.extend(addrs);
+        peers.extend(neighbors);
+    }
+    if !peers.is_empty() {
+        gate.sessions(&peers, crate::ha::node::SessionMode::Blocked)?;
+    }
+    Ok(vips)
 }
 
 /// 先只读核对两份独立证据与仲裁快照。只有已核实的无主初始状态才能新建证据目录。

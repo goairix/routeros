@@ -51,6 +51,17 @@ impl<P: Peers> Node<P> {
         }
         Ok(covered)
     }
+    /// 候选授权必须同时覆盖已确认端点；确认后的永久许可只保留当前配置。
+    pub(super) fn required_peers(&self, id: ImageRef, primary: bool) -> Result<BTreeSet<IpAddr>> {
+        let mut required = peers(self.instance(id)?.as_ref()).collect::<BTreeSet<_>>();
+        if primary
+            && let Some(d) = &self.current
+            && Self::pending(d).is_some_and(|r| r.ticket.candidate == id)
+        {
+            required.extend(peers(self.instance(d.confirmed)?.as_ref()));
+        }
+        Ok(required)
+    }
     pub(super) fn bgp_ready(&self, id: ImageRef, primary: bool, gate: &dyn Gate) -> Result<()> {
         let instance = self.instance(id)?;
         let records = self.log.routes.as_ref().and_then(|r| r.bgp.as_ref());
@@ -65,7 +76,7 @@ impl<P: Peers> Node<P> {
             return Err(err("BGP publish role or target differs"));
         }
         b.verify(&b.owned)?;
-        let want = peers(instance.as_ref()).collect::<BTreeSet<_>>();
+        let want = self.required_peers(id, primary)?;
         let (endpoints, mode) = gate.session_state()?;
         let expected = if primary {
             SessionMode::Forwarding

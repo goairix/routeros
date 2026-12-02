@@ -171,23 +171,32 @@ impl Replica {
         }
         Ok(())
     }
-    /// 仲裁器持有复接端的门禁锁，读取两端尚可应用的正文，核对潜在 VIP。
+    /// 仲裁器持有复接端的门禁锁，读取两端尚可应用的正文，核对潜在 VIP 和本机 BGP 对端。
     #[cfg(target_os = "linux")]
-    pub(super) fn virtual_ips(
+    pub(super) fn reconnect_addresses(
         dir: &std::path::Path,
         cluster: &str,
         node: &str,
         peer: &str,
-    ) -> Result<Vec<std::net::IpAddr>> {
+        target: &str,
+    ) -> Result<(
+        std::collections::BTreeSet<std::net::IpAddr>,
+        std::collections::BTreeSet<std::net::IpAddr>,
+    )> {
         let s: State = Store::read_at(dir, HaSnapshot::Replica)?;
         s.validate(cluster, node, peer)?;
-        let mut ips = Vec::new();
+        let mut vips = std::collections::BTreeSet::new();
+        let mut peers = std::collections::BTreeSet::new();
         for image in std::iter::once(&s.base).chain(s.staged.iter().map(|s| &s.candidate)) {
-            if let Some(a) = ConfigImage::decode(image.text.as_bytes())?.addresses {
-                ips.extend(a.vip.iter().map(|a| a.cidr.ip));
+            let image = ConfigImage::decode(image.text.as_bytes())?;
+            if let Some(b) = image.local_bgp(target) {
+                peers.extend(b.neighbors.iter().map(|n| n.address));
+            }
+            if let Some(a) = image.addresses {
+                vips.extend(a.vip.into_iter().map(|a| a.cidr.ip));
             }
         }
-        Ok(ips)
+        Ok((vips, peers))
     }
     pub(super) fn peer(&self) -> &str {
         &self.state.peer

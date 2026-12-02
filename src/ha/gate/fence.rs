@@ -236,11 +236,6 @@ impl Fencer {
             },
             true,
         )?;
-        let (peers, _) = gate.session_state()?;
-        if !peers.is_empty() {
-            gate.sessions(&peers, crate::ha::node::SessionMode::Blocked)?;
-            // 端口重新接通后仍封锁本机 BGP。节点先在 bgpd 中硬复位再放行。
-        }
         gate.role(None)?;
         Ok(gate)
     }

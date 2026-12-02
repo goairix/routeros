@@ -48,8 +48,11 @@ trait Peers {
 /// TCP 会话权限只由节点门禁管理。候选主机的 Forwarding 与转发共享内核过期元素。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SessionMode {
+    /// 隔离两个方向的受管 TCP，包括已经建立的连接。
     Blocked,
+    /// 备机回读拒绝出口后，允许双向 TCP 以维持入站学习。
     Listening,
+    /// 主机会话跟随当前转发规则，候选规则在内核中自动到期。
     Forwarding,
 }
 /// 一次应用期间独占门禁；准备许可与最终放行之间可以安全写入和回读。
@@ -501,7 +504,7 @@ impl<P: Peers> Node<P> {
             return Err(err("forwarding gate readback differs"));
         }
         let bgp = if continuous {
-            gate.sessions(&peers, SessionMode::Forwarding)
+            gate.sessions(&self.required_peers(id, true)?, SessionMode::Forwarding)
         } else {
             self.apply_bgp(id, d, &*gate, &peers, true, false)
         };
