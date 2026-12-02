@@ -166,3 +166,41 @@ mod tests {
 pub mod frr;
 
 pub mod recovery;
+
+impl Family {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "ospf" => Ok(Self::V2),
+            "ospfv3" => Ok(Self::V3),
+            _ => Err(Error::other("expected ospf or ospfv3")),
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::V2 => "ospf",
+            Self::V3 => "ospfv3",
+        }
+    }
+}
+
+/// 草稿只提交有变化的实例；对原来存在但已删除的实例显式发送空对象。
+pub fn patch(before: &Nodes, after: &Nodes) -> serde_json::Value {
+    let mut nodes = BTreeMap::new();
+    for n in before.keys().chain(after.keys()) {
+        let mut changes = BTreeMap::new();
+        for f in [Family::V2, Family::V3] {
+            let old = before.get(n).and_then(|v| v.get(&f));
+            let new = after.get(n).and_then(|v| v.get(&f));
+            if old != new {
+                changes.insert(
+                    f,
+                    new.map_or_else(|| serde_json::json!({}), |i| serde_json::json!(i)),
+                );
+            }
+        }
+        if !changes.is_empty() {
+            nodes.insert(n, changes);
+        }
+    }
+    serde_json::json!({"format":1,"nodes":nodes})
+}

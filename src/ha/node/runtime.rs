@@ -245,7 +245,7 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
             match r {
                 Request::Status => node.status(None),
                 Request::EditRoutes => node.edit_routes(false),
-                Request::EditConfig => node.edit_routes(true),
+                Request::EditConfig | Request::EditAll => node.edit_routes(true),
                 Request::CommitRoutes {
                     draft,
                     seconds,

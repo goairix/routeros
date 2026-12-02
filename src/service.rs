@@ -74,6 +74,12 @@ pub enum Request {
     EditRoutes,
     /// 返回同一版本的路由与受管地址，旧编辑协议保留原响应形状。
     EditConfig,
+    /// 包含已确认协议意图的新编辑协议。
+    EditAll,
+    OspfShow {
+        family: crate::protocols::ospf::Family,
+        destination: Option<std::net::IpAddr>,
+    },
     /// 合并草稿前在串行写入者内检查基线。双机请求还须携带用于追查结果的标识。
     CommitRoutes {
         draft: RouteDraft,
@@ -110,6 +116,13 @@ pub(crate) enum Reply {
     /// 连接线程继承节点的网络命名空间，独立完成查询以免阻塞确认或超时回滚。
     #[serde(skip)]
     Interfaces(Option<String>),
+    #[serde(skip)]
+    OspfView(
+        crate::protocols::ospf::Family,
+        Option<std::net::IpAddr>,
+        Option<Box<crate::protocols::ospf::recovery::Records>>,
+        u64,
+    ),
     #[serde(skip)]
     AddressPlan(Config, String, Option<String>, Option<Box<Records>>),
     Inventory(Vec<Installed>),
@@ -275,6 +288,9 @@ fn accept_clients(listener: UnixListener, jobs: Sender<Job>, node: Option<String
                             records.as_deref(),
                         )
                         .map(Reply::Ok);
+                    }
+                    Reply::OspfView(f, d, p, v) => {
+                        return protocols::view(f, d, p.as_deref(), v).map(Reply::Ok);
                     }
                     Reply::Interfaces(name) => crate::interfaces::show(name.as_deref())?,
                     Reply::Inventory(owned) => linux::show(&owned)?,
@@ -743,7 +759,7 @@ impl Manager {
     fn handle(&mut self, req: Request) -> Result<Reply> {
         let now = wall_ms()?;
         self.expire(now)?;
-        let explicit_ospf =
+        let mut explicit_ospf =
             matches!(&req,Request::Commit{config,..} if config.contains_key("protocols"));
         if explicit_ospf
             && let Err(e) = crate::protocols::ospf::recovery::Records::bound(
@@ -764,7 +780,22 @@ impl Manager {
                     self.state.routes.clone().map(Box::new),
                 ));
             }
-            Request::EditRoutes | Request::EditConfig => {
+            Request::OspfShow {
+                family,
+                destination,
+            } => {
+                return Ok(Reply::OspfView(
+                    family,
+                    destination,
+                    self.state
+                        .routes
+                        .as_ref()
+                        .and_then(|r| r.ospf.clone())
+                        .map(Box::new),
+                    self.state.active().id,
+                ));
+            }
+            Request::EditRoutes | Request::EditConfig | Request::EditAll => {
                 let mut intent = AddressIntent::default();
                 if let Some(a) = self
                     .state
@@ -791,7 +822,8 @@ impl Manager {
                         role: None,
                     },
                     routes,
-                    addresses: matches!(req, Request::EditConfig).then_some(intent),
+                    protocols:matches!(req,Request::EditAll).then(||json!({"format":1,"nodes":{"local":self.state.routes.as_ref().and_then(|r|r.ospf.as_ref()).map(|p|p.owned.clone()).unwrap_or_default()}})),
+                    addresses: matches!(req, Request::EditConfig | Request::EditAll).then_some(intent),
                 })?));
             }
             Request::CommitRoutes {
@@ -804,6 +836,14 @@ impl Manager {
                 }
                 // 同一轮 handle 内比较基线并走原提交流程，中间没有其他写入者。
                 explicit_addresses = draft.addresses.is_some();
+                explicit_ospf = draft.protocols.is_some();
+                if explicit_ospf
+                    && let Err(e) = crate::protocols::ospf::recovery::Records::bound(
+                        self.state.routes.as_ref().and_then(|r| r.ospf.as_ref()),
+                    )
+                {
+                    return Ok(Reply::Err(e.to_string()));
+                }
                 let config = draft
                     .base
                     .check(self.state.confirmed.id, None)
@@ -961,6 +1001,8 @@ impl Manager {
         let update = match req {
             Request::EditRoutes
             | Request::EditConfig
+            | Request::EditAll
+            | Request::OspfShow { .. }
             | Request::CommitRoutes { .. }
             | Request::Status
             | Request::AddressCheck { .. }

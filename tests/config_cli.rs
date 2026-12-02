@@ -433,3 +433,24 @@ fn ospf_transaction_binding_error_is_reported_before_allocating_version() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("OSPF backend not bound"));
     assert!(lab.ok(&["status"])["pending_id"].is_null());
 }
+
+#[test]
+fn ospf_shell_compares_without_changing_running_version() {
+    use std::process::Stdio;
+    let lab = Lab::new();
+    let mut child = lab
+        .cmd()
+        .arg("shell")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"configure\nset protocols ospf router-id 192.0.2.1\nset protocols ospf area 0.0.0.0 interface lan0 passive\ncompare\ndiscard\nexit\nexit\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("+ set protocols ospf area 0.0.0.0 interface lan0 passive")
+    );
+    assert_eq!(lab.ok(&["status"])["confirmed_version"], 0);
+}

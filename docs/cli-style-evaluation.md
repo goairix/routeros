@@ -84,3 +84,9 @@ commit --confirm-within 30s
 ```
 
 文件入口使用 `interface_addresses`。节点和 VIP 两个集合都要提供，省略整个字段会继承已受管地址。单机文件中使用节点键 `local` 和空的 `virtual` 数组。执行 `routeros --state-dir DIR interface address check --file FILE` 可在指定节点读取现场预检。双机正式提交时还会向备机取得持久回执。同一 IP 已占用且前缀或设备不同会报告冲突，需要先安全撤下旧地址后再提交新归属。[完整 JSON 示例与配置语义](superpowers/plans/2026-12-02-interface-addresses-implementation.md)
+
+## 单机双栈 OSPF
+
+部署为管理服务设置 `ROUTEROS_FRR_DIR`，指向该节点已启动的 FRR 守护进程的绝对 socket 目录。单机用 `set protocols ospf router-id 192.0.2.1` 设置 IPv4 实例，用 `set protocols ospf area 0.0.0.0 interface transit0` 启用中转接口；在业务接口的命令末尾加 `passive` 只通告前缀。IPv6 对应的树名为 `ospfv3`。用 `delete protocols ospfv3` 从草稿移除该实例。修改后用 `compare` 核对差异，再执行 `commit --confirm-within 30s` 并按返回的版本号确认。
+
+操作态 `show protocols ospf 198.51.100.7` 或批处理 `protocols show ospf 198.51.100.7` 查看该地址族的实例、邻居、接口、协议路由及给定目的的内核选路。省略目的地址时只查协议状态。

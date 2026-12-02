@@ -3,6 +3,7 @@
 //! 运行态查询与提交走 Unix socket。服务端负责核对版本、任期和内核所有权，并执行限时回滚。
 
 mod completion;
+mod ospf;
 
 use crate::{call_cli, parse_seconds};
 use completion::{Commands, SET_DIRECT, SET_VIA};
@@ -18,11 +19,14 @@ use std::{
     path::Path,
 };
 
+use routeros::protocols::ospf::{Family, Nodes};
 type Routes = BTreeMap<(String, u32), Route>;
 
 /// original 始终代表开始编辑或上次成功提交时看到的版本，用于生成可审阅的差异。
 struct Draft {
     base: EditBase,
+    original_protocols: Nodes,
+    protocols: Nodes,
     original: Routes,
     current: Routes,
     original_addresses: Intent,
@@ -31,7 +35,7 @@ struct Draft {
 
 impl Draft {
     fn open(dir: &Path) -> Result<Self> {
-        let draft: RouteDraft = serde_json::from_value(service::call(dir, Request::EditConfig)?)?;
+        let draft: RouteDraft = serde_json::from_value(service::call(dir, Request::EditAll)?)?;
         let original: Routes = draft
             .routes
             .into_iter()
@@ -39,7 +43,14 @@ impl Draft {
             .collect();
         let mut addresses = draft.addresses.unwrap_or_default();
         addresses.canonicalize();
+        let mut protocols: Nodes = match draft.protocols {
+            Some(v) => serde_json::from_value(v["nodes"].clone())?,
+            None => Nodes::new(),
+        };
+        protocols.retain(|_, m| !m.is_empty());
         Ok(Self {
+            original_protocols: protocols.clone(),
+            protocols,
             original_addresses: addresses.clone(),
             addresses,
             base: draft.base,
@@ -49,7 +60,9 @@ impl Draft {
     }
 
     fn changed(&self) -> bool {
-        self.original != self.current || self.original_addresses != self.addresses
+        self.original_protocols != self.protocols
+            || self.original != self.current
+            || self.original_addresses != self.addresses
     }
     /// 只在合法的配置路径上改草稿；最终归属和冲突由服务端以当前部署再次校验。
     fn edit_address(&mut self, set: bool, path: &[&str]) -> Result<()> {
@@ -89,6 +102,14 @@ impl Draft {
     fn compare(&self, out: &mut impl Write) -> Result<()> {
         if !self.changed() {
             return writeln!(out, "没有未提交的变更");
+        }
+        let old = ospf::lines(&self.original_protocols, self.base.role.is_some());
+        let new = ospf::lines(&self.protocols, self.base.role.is_some());
+        for row in old.difference(&new) {
+            writeln!(out, "- {row}")?;
+        }
+        for row in new.difference(&old) {
+            writeln!(out, "+ {row}")?;
         }
         for (sign, from, to) in [
             ("-", &self.original, &self.current),
@@ -148,6 +169,9 @@ impl Draft {
         }
         let draft = RouteDraft {
             base: self.base.clone(),
+            protocols: (self.protocols != self.original_protocols).then(|| {
+                routeros::protocols::ospf::patch(&self.original_protocols, &self.protocols)
+            }),
             addresses: (self.original_addresses != self.addresses).then(|| self.addresses.clone()),
             routes: self.current.values().cloned().collect(),
         };
@@ -168,6 +192,7 @@ impl Draft {
             .ok_or_else(|| Error::other("missing deadline; check status"))?;
         // 若本次变更超时，后续编辑仍绑定该版本，服务会要求重新读取已回滚的基线。
         self.base.version = id;
+        self.original_protocols.clone_from(&self.protocols);
         self.original.clone_from(&self.current);
         self.original_addresses.clone_from(&self.addresses);
         writeln!(out, "待确认版本 {id}，截止时间 {deadline}（Unix 毫秒）")
@@ -288,6 +313,16 @@ fn command(
                         return Err(Error::other("草稿中没有这条受管路由"));
                     }
                 }
+                [verb @ ("set" | "delete"), path @ ..]
+                    if matches!(path, ["protocols", ..] | ["nodes", _, "protocols", ..]) =>
+                {
+                    ospf::edit(
+                        &mut d.protocols,
+                        d.base.role.is_some(),
+                        *verb == "set",
+                        path,
+                    )?
+                }
                 [op @ ("set" | "delete"), path @ ..]
                     if matches!(path.first(), Some(&("interfaces" | "nodes" | "ha"))) =>
                 {
@@ -309,6 +344,14 @@ fn show(dir: &Path, args: &[&str], out: &mut impl Write) -> Result<()> {
         ["interfaces"] => Request::InterfaceShow { name: None },
         ["interfaces", name] => Request::InterfaceShow {
             name: Some((*name).to_owned()),
+        },
+        ["protocols", f, rest @ ..] if rest.len() <= 1 => Request::OspfShow {
+            family: Family::parse(f)?,
+            destination: rest
+                .first()
+                .map(|s| s.parse())
+                .transpose()
+                .map_err(Error::other)?,
         },
         ["route"] => Request::RouteShow,
         ["status" | "ha"] => Request::Status,

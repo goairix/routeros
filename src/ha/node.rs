@@ -736,6 +736,7 @@ impl<P: Peers> Node<P> {
                 version: d.confirmed.version,
                 role: Some(d.role),
             },
+            protocols: None,
             routes: image.managed,
             addresses: addresses.then(|| image.addresses.unwrap_or_default()),
         })?)
@@ -831,6 +832,9 @@ impl<P: Peers> Node<P> {
                 (config, addr, want)
             }
             Proposal::Routes(draft) => {
+                if draft.protocols.is_some() {
+                    return Err(err("OSPF HA backend not enabled"));
+                }
                 draft.base.check(d.confirmed.version, Some(&d.role))?;
                 let addr = draft.addresses.clone().or(baseline.addresses.clone());
                 let (config, want) = draft.merge(baseline.config.clone(), &baseline.managed)?;

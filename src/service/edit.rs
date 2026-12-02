@@ -32,6 +32,9 @@ impl EditBase {
 pub struct RouteDraft {
     pub base: EditBase,
     pub routes: Vec<Route>,
+    /// 只有本次编辑的协议实例进入提交。旧编辑客户端继续使用原响应形状。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocols: Option<serde_json::Value>,
     /// 缺省时不解释历史配置中的同名字段，旧客户端也可继续只编辑路由。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addresses: Option<crate::interfaces::address::Intent>,
@@ -43,7 +46,7 @@ impl RouteDraft {
         baseline: &[Route],
     ) -> Result<(Config, Vec<Route>)> {
         normalize_routes(&mut self.routes)?;
-        if self.addresses.is_none()
+        if (self.addresses.is_none() && self.protocols.is_none())
             || self.routes.len() != baseline.len()
             || self.routes.iter().any(|r| !baseline.contains(r))
         {
@@ -51,6 +54,9 @@ impl RouteDraft {
                 "routes".into(),
                 serde_json::value::to_raw_value(&self.routes)?,
             );
+        }
+        if let Some(p) = self.protocols {
+            config.insert("protocols".into(), serde_json::value::to_raw_value(&p)?);
         }
         if let Some(a) = self.addresses {
             config.insert(

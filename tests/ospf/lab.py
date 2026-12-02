@@ -137,7 +137,28 @@ def transaction(root, stack):
     wait(lambda: json.loads(r.cli("status").stdout)["pending_id"] is None)
     for name in ("ospfd", "ospf6d"):
         assert "router-id" not in r.running(name)
-    version = json.loads(r.commit(c).stdout)["pending_id"]
+    commands = ["configure"]
+    for proto in ("ospf", "ospfv3"):
+        commands.extend(
+            [
+                f"set protocols {proto} router-id 192.0.2.1",
+                f"set protocols {proto} area 0.0.0.0 interface lan0 passive",
+            ]
+        )
+    r.cli(
+        "shell",
+        input="\n".join(
+            commands + ["compare", "commit --confirm-within 20s", "exit", "exit", ""]
+        ),
+    )
+    version = json.loads(r.cli("status").stdout)["pending_id"]
+    for proto in ("ospf", "ospfv3"):
+        view = json.loads(r.cli("protocols", "show", proto).stdout)
+        assert (
+            view["configured"]["router_id"] == "192.0.2.1"
+            and "neighbor" in view
+            and "route" in view
+        )
     r.cli("confirm", str(version))
     stop(r.processes["ospfd"])
     r.daemon("ospfd")

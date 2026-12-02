@@ -9,7 +9,7 @@ use std::{
     process::ExitCode,
 };
 
-const USAGE: &str = "routeros --state-dir DIR {serve | shell | ha init --config FILE | ha arbiter | ha promote --node ID | ha rejoin --node ID | status [--request-id ID] | interface show [NAME] | interface address check --file FILE | route show | route reconcile | confirm ID [--request-id ID] | commit --file PATH --confirm-within 30s [--request-id ID]}";
+const USAGE: &str = "routeros --state-dir DIR {serve | shell | ha init --config FILE | ha arbiter | ha promote --node ID | ha rejoin --node ID | status [--request-id ID] | interface show [NAME] | interface address check --file FILE | protocols show {ospf|ospfv3} [DESTINATION] | route show | route reconcile | confirm ID [--request-id ID] | commit --file PATH --confirm-within 30s [--request-id ID]}";
 
 /// serve 在本进程管理配置；其他子命令读入参数并联系同一状态目录的服务。
 fn run() -> Result<()> {
@@ -80,6 +80,16 @@ fn run() -> Result<()> {
                     .to_owned(),
             ),
         },
+        (Some("protocols"), [action, f, tail @ ..]) if action == "show" && tail.len() <= 1 => {
+            Request::OspfShow {
+                family: routeros::protocols::ospf::Family::parse(f.to_str().unwrap_or_default())?,
+                destination: tail
+                    .first()
+                    .map(|s| s.to_str().unwrap_or_default().parse())
+                    .transpose()
+                    .map_err(Error::other)?,
+            }
+        }
         (Some("route"), [action]) if action == "show" => Request::RouteShow,
         (Some("route"), [action]) if action == "reconcile" => Request::Reconcile,
         (Some("confirm"), [id]) => Request::Confirm {

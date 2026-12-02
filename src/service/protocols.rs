@@ -102,3 +102,39 @@ impl Manager {
         )
     }
 }
+
+/// 连接线程独立查询邻居、接口、协议 RIB 和指定目的的内核选路；版本来自管理线程采样。
+pub(crate) fn view(
+    f: ospf::Family,
+    dest: Option<std::net::IpAddr>,
+    state: Option<&recovery::Records>,
+    version: u64,
+) -> Result<serde_json::Value> {
+    let instance = state.and_then(|p| {
+        p.journal
+            .as_ref()
+            .map(|j| &j.desired)
+            .unwrap_or(&p.owned)
+            .get(&f)
+    });
+    let mut v = serde_json::json!({"family":f,"version":version,"configured":instance});
+    if let Some(p) = state
+        && instance.is_some()
+    {
+        for field in ["neighbor", "interface", "route"] {
+            v[field] = p.binding.operational(f, field)?;
+        }
+    }
+    if let Some(ip) = dest {
+        if ip.is_ipv4() != (f == ospf::Family::V2) {
+            return Err(std::io::Error::other("destination family mismatch"));
+        }
+        v["kernel"] = serde_json::json!(crate::iproute2::rows(&[
+            "-j",
+            "route",
+            "get",
+            &ip.to_string()
+        ])?);
+    }
+    Ok(v)
+}

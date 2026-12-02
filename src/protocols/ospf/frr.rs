@@ -191,8 +191,10 @@ impl Binding {
     pub fn read_running(&self, f: Family) -> Result<Running> {
         Running::parse(f, &self.session(f)?.cmd("write terminal")?)
     }
-    pub fn operational(&self, f: Family, neighbors: bool) -> Result<Value> {
-        let field = if neighbors { "neighbor" } else { "route" };
+    pub fn operational(&self, f: Family, field: &str) -> Result<Value> {
+        if !matches!(field, "neighbor" | "route" | "interface") {
+            return Err(Error::other("unknown OSPF status query"));
+        }
         let text = self
             .session(f)?
             .cmd(&format!("show {} {field} json", f.show()))?;
