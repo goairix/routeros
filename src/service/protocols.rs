@@ -50,7 +50,10 @@ pub(super) fn prepare(
         if let Some(i) = &want {
             normalized.insert("bgp".into(), serde_json::to_value(i)?);
         }
-        b.prepare(version, bgp::recovery::Target::local(want, true)?)?;
+        b.prepare(
+            version,
+            bgp::recovery::Target::after(want, true, addresses)?,
+        )?;
         r.bgp = Some(b);
     }
     if ospf_config.is_some() || r.ospf.is_some() {
@@ -129,6 +132,17 @@ impl Manager {
             return Ok(Ok(()));
         };
         let want = if undo { &b.owned } else { b.target() }.clone();
+        if !undo {
+            match bgp::recovery::Target::local(want.instance.clone(), want.publish) {
+                Ok(actual) if actual.uplinks != want.uplinks => {
+                    return Ok(Err(Error::other(
+                        "BGP neighbor uplinks changed after preflight",
+                    )));
+                }
+                Err(e) => return Ok(Err(e)),
+                _ => (),
+            }
+        }
         let mut storage_error = None;
         let applied = b.converge(
             &want,

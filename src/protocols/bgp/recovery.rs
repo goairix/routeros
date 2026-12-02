@@ -21,9 +21,38 @@ pub struct Target {
 }
 impl Target {
     pub fn local(instance: Option<Instance>, publish: bool) -> Result<Self> {
+        Self::after(instance, publish, &[])
+    }
+    /// 预检时允许同一事务新增直连地址。执行阶段不传候选地址，实际出口仍须与预检一致。
+    pub(crate) fn after(
+        instance: Option<Instance>,
+        publish: bool,
+        addresses: &[crate::interfaces::address::Address],
+    ) -> Result<Self> {
         let mut uplinks = BTreeSet::new();
         if let Some(i) = &instance {
             for n in &i.neighbors {
+                let planned = addresses
+                    .iter()
+                    .filter(|a| n.interface.as_ref().is_none_or(|dev| *dev == a.dev))
+                    .filter(|a| match (a.cidr.ip, n.address) {
+                        (std::net::IpAddr::V4(local), std::net::IpAddr::V4(peer)) => {
+                            local != peer
+                                && (local.to_bits() ^ peer.to_bits()).leading_zeros()
+                                    >= a.cidr.len.into()
+                        }
+                        (std::net::IpAddr::V6(local), std::net::IpAddr::V6(peer)) => {
+                            local != peer
+                                && (local.to_bits() ^ peer.to_bits()).leading_zeros()
+                                    >= a.cidr.len.into()
+                        }
+                        _ => false,
+                    })
+                    .max_by_key(|a| a.cidr.len);
+                if let Some(a) = planned {
+                    uplinks.insert(a.dev.clone());
+                    continue;
+                }
                 let addr = n.address.to_string();
                 let mut args = vec!["-j", "route", "get", &addr];
                 if let Some(dev) = &n.interface {
