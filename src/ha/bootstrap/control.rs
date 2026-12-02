@@ -136,6 +136,10 @@ pub(super) fn serve(dir: &Path, cfg: Config, store: Store, seed: Checkpoint) -> 
                     &ids[1 - idx],
                 )?);
             }
+            if !vips.is_empty() {
+                Store::read_at::<crate::ha::node::Journal>(&cfg.nodes[i].dir, Kind::Node)?
+                    .check_rejoin(&vips)?;
+            }
             fencer.check_standby_addresses(i, &vips)?;
         }
         if rejoin {

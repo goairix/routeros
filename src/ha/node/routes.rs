@@ -213,6 +213,14 @@ pub(super) fn converge(
         .and_then(|a| a.journal.as_ref())
         .is_some_and(|j| j.version != version || !same_addresses(&j.desired, addresses))
     {
+        if r.addresses
+            .as_mut()
+            .unwrap()
+            .retain_needed_restores(addresses)?
+        {
+            permit()?;
+            save(r)?;
+        }
         let restored = address_stage(r, false, true, &mut save, &mut permit)?;
         let mut clean = true;
         if let Some(mut j) = r.journal.clone()

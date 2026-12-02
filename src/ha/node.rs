@@ -95,6 +95,29 @@ impl Journal {
             confirmations: BTreeMap::new(),
         }
     }
+    /// 旧主离线时内核可能已经撤下 VIP，但未结日志仍可能在恢复中把它加回。
+    #[cfg(target_os = "linux")]
+    pub(super) fn check_rejoin(
+        &self,
+        vips: &std::collections::BTreeSet<std::net::IpAddr>,
+    ) -> Result<()> {
+        let r = self
+            .routes
+            .as_ref()
+            .ok_or_else(|| err("unverified standby address ownership"))?;
+        r.validate()?;
+        if let Some(a) = &r.addresses
+            && a.owned
+                .iter()
+                .chain(a.journal.iter().flat_map(|j| &j.desired))
+                .any(|i| vips.contains(&i.address.cidr.ip))
+        {
+            return Err(err(
+                "standby must finish virtual address recovery before reconnect",
+            ));
+        }
+        Ok(())
+    }
     pub(super) fn arbiter(&self) -> &Path {
         &self.arbiter
     }

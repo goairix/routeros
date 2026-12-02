@@ -347,6 +347,26 @@ impl Records {
         }
         Ok(())
     }
+    /// 角色变化后，新目标和旧操作都要求地址缺席时可直接收回删除回执。
+    /// 这避免备机在补偿期间短暂装回只属于主机的 VIP。
+    pub(crate) fn retain_needed_restores(&mut self, want: &[Address]) -> Result<bool> {
+        let Some(j) = self.journal.as_mut() else {
+            return Ok(false);
+        };
+        let mut retired = BTreeSet::new();
+        for c in &j.changes {
+            if !c.add && !want.contains(&c.item.address) && expect(&c.item, false, false).is_ok() {
+                retired.insert(c.item.clone());
+            }
+        }
+        if retired.is_empty() {
+            return Ok(false);
+        }
+        self.owned.retain(|i| !retired.contains(i));
+        j.changes.retain(|c| !retired.contains(&c.item));
+        self.validate()?;
+        Ok(true)
+    }
     /// 所有权必须来自已确认回执；不采纳相同值的现场地址。
     pub fn prepare(
         &self,

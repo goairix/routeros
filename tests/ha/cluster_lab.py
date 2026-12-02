@@ -205,6 +205,27 @@ def address_handover(lab, expire):
         probe(2)
 
 
+def withdrawn_vip_cannot_reappear_on_rejoin(lab):
+    vip = {"dev": "eth1", "cidr": "fd42:1::98/64"}
+    config = {"interface_addresses": {"format": 1, "nodes": {}, "virtual": [vip]}}
+    base = lab.commit(config, "initial-vip")
+    lab.confirm(base)
+    config["interface_addresses"]["virtual"] = []
+    pending = lab.commit(config, "withdraw-vip", seconds=12)
+    lab.stop(lab.nodes["a"])
+    lab.promote("B", 2)
+    await_state(lab, "b", pending)
+    # 原主内核已空，但其磁盘仍有能在补偿时重新添加 VIP 的日志。
+    assert lab.cli("ha", "rejoin", "--node", "A", check=False).returncode
+    lab.start_node("a")
+    wait(lambda: lab.status_of("a")["address_state"]["journal"] is None)
+    lab.cli("ha", "rejoin", "--node", "A")
+    await_state(lab, "b", base)
+    for n in "ab":
+        info = json.loads(lab.ip(n,"-j","addr","show","dev","eth1").stdout)[0]["addr_info"]
+        assert any(a["local"] == "fd42:1::98" for a in info) == (n == "b")
+
+
 def address_plan_selects_node_and_virtual(lab):
     path = lab.root / "addresses.json"
     rows = {
