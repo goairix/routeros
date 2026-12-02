@@ -33,10 +33,13 @@ struct Node {
 struct Config {
     cluster: String,
     arbiter_dir: PathBuf,
+    /// 第四项实验的 veth 对端必须属于独立的命名空间。省略时只提供状态。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fence_netns: Option<String>,
     nodes: [Node; 2],
 }
 
-fn label(s: &str) -> bool {
+pub(super) fn label(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s != "."
@@ -454,7 +457,7 @@ fn read_binding(dir: &Path) -> Result<Binding> {
     Ok(h)
 }
 
-/// 当前只开放已完成引导的无主仲裁器状态，换任入口随隔离控制器接入。
+/// 按节点独立证据重开仲裁器；配置隔离命名空间后允许显式换任。
 pub fn serve(dir: &Path) -> Result<()> {
     let store = Store::open_existing(dir)?;
     let m: Manifest = store.read_ha(Kind::Bootstrap)?;
@@ -475,7 +478,26 @@ pub fn serve(dir: &Path) -> Result<()> {
             return Err(Error::other("node evidence differs from arbiter seed"));
         }
     }
+    #[cfg(target_os = "linux")]
+    if cfg.fence_netns.is_some() {
+        return control::serve(dir, cfg, store, seed);
+    }
     let mut a = Authority::open(store, &seed)?;
-    let status = serde_json::json!({"role":{"cluster":cfg.cluster,"term":0,"owner":null},"confirmed_version":m.base.version,"high_water":m.high_water});
-    crate::service::serve_arbiter_status(dir, a.store_mut(), status)
+    let socket = crate::service::ArbiterSocket::bind(dir, a.store_mut())?;
+    socket.serve(|req| match req {
+        crate::service::Request::Status => status(&a),
+        _ => Err(Error::other(
+            "role changes require isolated Linux fence_netns and node namespaces",
+        )),
+    })
 }
+
+fn status(a: &Authority) -> Result<serde_json::Value> {
+    let d = a.status()?;
+    Ok(
+        serde_json::json!({"role":d.role,"confirmed_version":d.confirmed.version,"high_water":d.high_water}),
+    )
+}
+
+#[cfg(target_os = "linux")]
+mod control;

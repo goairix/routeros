@@ -169,3 +169,6 @@ mod tests {
 
 pub mod replica;
 pub mod wire;
+
+#[cfg(target_os = "linux")]
+pub mod gate;

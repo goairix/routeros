@@ -335,6 +335,13 @@ impl Authority {
         Ok(())
     }
 
+    /// 管理状态报告持久决定。候选的实时预算须另行采样。
+    pub(super) fn status(&self) -> Result<Decision> {
+        if self.frozen {
+            return Err(Error::other("authority durability unknown"));
+        }
+        Ok(self.reply(self.live_index(), None))
+    }
     /// 单线程串行裁决。时间收紧或到期先独立落盘，即使紧随其后的命令被拒绝。
     pub fn decide(&mut self, command: Command, now: ClockSample) -> Result<Decision> {
         if self.frozen {

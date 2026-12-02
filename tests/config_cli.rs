@@ -163,6 +163,8 @@ fn restart_preserves_deadline_and_rolls_back_without_request() {
 #[test]
 fn second_writer_invalid_inputs_and_racing_commits() {
     let lab = Lab::new();
+    assert!(!lab.run(&["ha", "promote", "--node", "B"]).status.success());
+    lab.ok(&["status"]);
     assert!(lab.rejects_start());
     let file = lab.dir.join("input.json");
     let args = [

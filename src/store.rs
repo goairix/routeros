@@ -42,6 +42,8 @@ pub enum HaSnapshot {
     Bootstrap,
     /// 节点保留其原单机快照的原始字节和绑定身份。
     Backup,
+    /// 隔离控制器在节点目录独立保存的最新角色证据。
+    Fence,
 }
 
 impl HaSnapshot {
@@ -51,6 +53,7 @@ impl HaSnapshot {
             Self::Replica => "ha-replica.json",
             Self::Bootstrap => "ha-bootstrap.json",
             Self::Backup => "ha-backup.json",
+            Self::Fence => "ha-fence.json",
         }
     }
 }
@@ -164,6 +167,7 @@ impl Store {
     /// 快照路径不存在时初始化；已有但不可读的快照须原样保留。
     pub fn load(&self) -> Result<State> {
         for kind in [
+            HaSnapshot::Fence,
             HaSnapshot::Backup,
             HaSnapshot::Replica,
             HaSnapshot::Bootstrap,

@@ -36,6 +36,13 @@ const MAX_CLIENTS: usize = 32;
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 /// 每次本地连接处理一个管理请求。
 pub enum Request {
+    /// 实验仲裁器隔离旧主后换任；返回节点只能在关闭本地门禁后重接端口。
+    Promote {
+        node: String,
+    },
+    Rejoin {
+        node: String,
+    },
     /// 查询版本、待确认编号和确认期限。
     Status,
     /// 枚举当前命名空间所有路由表。
@@ -43,9 +50,14 @@ pub enum Request {
     /// 核对现场并继续上次未能完成的恢复。
     Reconcile,
     /// 仅确认与 id 匹配的变更。
-    Confirm { id: u64 },
+    Confirm {
+        id: u64,
+    },
     /// 临时应用配置，seconds 指定确认窗口的秒数。
-    Commit { config: Config, seconds: u64 },
+    Commit {
+        config: Config,
+        seconds: u64,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -472,6 +484,9 @@ impl Manager {
         self.expire(now)?;
         let journal = self.state.routes.as_ref().and_then(|r| r.journal.as_ref());
         match req {
+            Request::Promote { .. } | Request::Rejoin { .. } => {
+                return Ok(Reply::Err("HA arbiter required".into()));
+            }
             Request::Status => {
                 let mut v = status(&self.state);
                 if let Some(err) = &self.route_error {
@@ -575,7 +590,11 @@ impl Manager {
         }
         let mut candidate = self.state.clone();
         let update = match req {
-            Request::Status | Request::RouteShow | Request::Reconcile => unreachable!(),
+            Request::Status
+            | Request::RouteShow
+            | Request::Reconcile
+            | Request::Promote { .. }
+            | Request::Rejoin { .. } => unreachable!(),
             Request::Commit { config, seconds } => candidate.commit(config, seconds, now),
             Request::Confirm { id } => candidate.confirm(id),
         };
@@ -602,16 +621,21 @@ impl Manager {
     }
 }
 
-/// 在已验证的无主引导阶段，通过现有 CLI 提供仲裁状态查询。
-pub(crate) fn serve_arbiter_status(dir: &Path, store: &Store, status: Value) -> Result<()> {
-    for (request, response) in listen(dir, store)? {
-        let reply = match request {
-            Request::Status => Reply::Ok(status.clone()),
-            _ => Reply::Err("arbiter has no forwarding role".into()),
-        };
-        let _ = response.send(reply);
+/// 与单机服务共用连接层，仲裁操作只在一个线程中串行执行。
+pub(crate) struct ArbiterSocket(mpsc::Receiver<Job>);
+impl ArbiterSocket {
+    pub(crate) fn bind(dir: &Path, store: &Store) -> Result<Self> {
+        Ok(Self(listen(dir, store)?))
     }
-    Err(Error::other("arbiter listener stopped"))
+    pub(crate) fn serve(self, mut handle: impl FnMut(Request) -> Result<Value>) -> Result<()> {
+        for (request, response) in self.0 {
+            let reply = handle(request)
+                .map(Reply::Ok)
+                .unwrap_or_else(|e| Reply::Err(e.to_string()));
+            let _ = response.send(reply);
+        }
+        Err(Error::other("arbiter listener stopped"))
+    }
 }
 
 /// 单机与仲裁器共用私有管理套接字、连接数限制和逐帧超时。
