@@ -1,6 +1,6 @@
 # 企业路由 CLI 风格选型
 
-**已确定首版交互 CLI 采用 VyOS 风格的配置树**。2026-12-02 经 HITL 选定 `set`、`delete`、`compare` 为编辑与审阅的主要操作。设计建议运维人员用 `show` 看实况，进入 `configure` 后编辑私有草稿。配置提交、按版本确认、超时在线回滚和双机接管遵循 RouterOS 的事务规则。已有 JSON 文件命令仍是脚本入口。下文给出拟议语法与验收条件。[项目代码架构](architecture.md)
+**已确定首版交互 CLI 采用 VyOS 风格的配置树**。2026-12-02 经 HITL 选定 `set`、`delete`、`compare` 为编辑与审阅的主要操作。运维人员可用 `show` 看实况，进入 `configure` 后编辑私有草稿。配置提交、按版本确认、超时在线回滚和双机接管遵循 RouterOS 的事务规则。已有 JSON 文件命令仍是脚本入口。静态路由的交互入口为 `routeros --state-dir DIR shell`。[项目代码架构](architecture.md)
 
 选型用同一个工作场景衡量：远程添加一条企业网段的静态路由，确认出口正确后保留变更，失联时自动恢复，换主后能查清这笔请求的结果。优先考虑误改风险、与当前事务模型的匹配程度，其次考虑网工入门成本和脚本维护成本。目前没有首批客户指定要迁移的厂商脚本。下表的产品行为来自官方文档，项目适配和培训成本属于工程判断。
 
@@ -15,9 +15,9 @@
 
 **选择理由。** 当前系统一次提交一份配置，适合先编辑、多次比较、一次应用。VyOS 风格可以把终端输入和 JSON 文件映射到同一个服务命令，在两种入口中复用版本、所有权和回滚测试。对于频繁键入长路径的问题，首版建议提供 Tab 补全、`?` 上下文帮助和显示当前模式的提示符。脚本使用完整命令和结构化结果。厂商配置文件导入需要单独定义支持范围。
 
-## 拟议的 RouterOS 操作
+## 在 RouterOS 中编辑双栈静态路由
 
-以下示例是**待评审的本项目语法**。目的网段、出口、下一跳和 Linux metric 对应现有静态路由字段。已有配置文件和自动化调用沿用 `routeros --state-dir DIR commit --file PATH --confirm-within 30s`、`confirm ID`、`route show` 和 `status`。[当前 CLI](../src/main.rs) · [路由输入与所有权](superpowers/specs/2026-12-01-dual-stack-static-routes-design.md)
+先启动状态目录对应的管理服务，然后在另一个终端打开 shell。目的网段、出口、下一跳和 Linux metric 对应现有静态路由字段。已有配置文件和自动化调用沿用 `routeros --state-dir DIR commit --file PATH --confirm-within 30s`、`confirm ID`、`route show` 和 `status`。[当前 CLI](../src/main.rs) · [路由输入与所有权](superpowers/specs/2026-12-01-dual-stack-static-routes-design.md)
 
 ```text
 $ routeros --state-dir /var/lib/routeros shell
@@ -27,17 +27,21 @@ router(config)> set routing static 198.51.100.0/24 metric 100 via 192.0.2.1 dev 
 router(config)> set routing static 2001:db8:20::/64 metric 100 via fe80::1 dev wan1
 router(config)> compare
 router(config)> commit --confirm-within 30s
-待确认版本 42，原截止时间 2026-12-02T10:00:30+08:00，剩余 27 秒（示例）
+待确认版本 42，截止时间 1796176830000（Unix 毫秒）
 router(config)> run show route
 router(config)> confirm 42
 ```
 
-- **查什么。** `show route` 查询内核实况，标明地址族、表、前缀、出口、metric 和管理归属。`compare` 展示草稿相对打开时基线的改动。配置模式中的 `run show …` 执行运行态查询。双机扩展的 `show ha` 显示节点、角色、同步和门禁，`show transaction --request-id ID` 展示仲裁决定与本机应用状态，对应已规划的批处理 `status --request-id ID`。
+- **查什么。** `show route` 查询内核实况，标明地址族、表、前缀、出口、metric 和管理归属。`compare` 展示草稿相对打开时基线的改动。配置模式中的 `run show …` 执行运行态查询。双机模式下 `show ha` 显示节点、任期、应用状态和转发门禁，`show transaction --request-id ID` 展示仲裁决定与本机应用状态，对应批处理 `status --request-id ID`。
 - **改什么。** 路由以地址族、主表、前缀和 metric 区分。`delete routing static 198.51.100.0/24 metric 100` 只从草稿移除这个受管条目。保留其他 metric 的条目和未编辑的 JSON 字段。CLI 中 `metric` 表示内核优先级，动态协议的管理距离另设字段。[FRR 对内核 metric 的说明](https://docs.frrouting.org/en/stable-10.4/zebra.html)
 - **谁能确认。** 管理服务检查草稿基线、角色和待确认版本。新建会话也可在期限内执行 `confirm 42`，换主沿用原期限。确认成功即持久保存。无人确认时在线回滚。两人从同一基线编辑，先提交者生效后，另一份旧草稿提交时应提示重新读取基线并复核差异。
 - **失败怎么查。** 双机模式下，CLI 发送前给出请求标识。备机暂存回执丢失且尚未请求仲裁生效时明确报告失败。仲裁可能已决定而回复丢失时，报告“结果待核实”，可换会话按原请求标识查询。暂存草稿、已生效待确认版本、已确认版本应使用不同的状态文字。[配置复制与限时确认](superpowers/specs/2026-12-01-ha-config-replication-design.md)
 
-## 建议验收
+在任一模式输入 `?` 可查看命令，输入 `set routing static ?` 可查看路由参数。`discard` 丢弃本会话的草稿并重新读取服务基线。配置模式中有未提交改动时，`exit` 会提示先提交或丢弃。关闭终端会丢弃本地草稿；已提交版本的期限由服务继续执行。通过管道输入多行命令时，第一条出错的命令使进程以失败状态退出。Tab 补全留待后续实现。
+
+## 验收情况
+
+单机 Linux 测试用同时打开的两个 shell 检查草稿隔离、旧版本拒绝、未知 JSON 大整数保留和退出后超时回滚。HA 三进程测试用 IPv4 与 IPv6 探针验证主机提交和换任后的转发，并在新主机上用原版本号确认。运维人员可用性试验和 PVE 跨机实测仍待安排。[单机用例](../tests/linux_static_routes.rs) · [双机用例](../tests/ha/cluster_lab.py)
 
 1. 两位管理员分别编辑同一基线。仅执行 `set/delete` 时，运行路由与另一人的草稿均保持原样。`compare` 准确显示该会话的改动。较旧的草稿提交时不能覆盖已确认的新配置。
 2. 用文件和交互命令分别提交等价的双栈静态路由，在独立 Linux 查询中得到相同的受管集合、出口与 metric。已有脚本的 JSON 标准输出、退出码和数字版 `confirm ID` 继续通过原有测试。
