@@ -33,7 +33,10 @@ routeros/
 │   │   ├── gate.rs                  # Linux 双栈转发门禁与候选许可到期
 │   │   ├── gate/fence.rs            # 仲裁侧业务端口隔离、身份核对与重接
 │   │   ├── node.rs                  # 提交、确认、超时回滚与请求状态查询
-│   │   └── node/                    # 绑定的仲裁/复制通道、门禁适配与协调器故障测试
+│   │   └── node/
+│   │       ├── runtime.rs           # 绑定节点命名空间、门禁和复制通道
+│   │       ├── routes.rs            # 双端预检、本机逐键应用、回读与恢复
+│   │       └── tests.rs             # 协调器故障与重试测试
 │   ├── cli/                         # [建议] VyOS 风格交互、私有草稿与差异展示
 │   ├── interfaces/                  # [建议] 逻辑出口、地址与链路状态
 │   ├── protocols/                   # [建议] OSPF、BGP 配置与邻居查询
@@ -48,8 +51,9 @@ routeros/
 │   ├── ha_cluster.rs                # [HA 计划] 三进程故障验收
 │   ├── ha/support.rs                # [HA 计划] 多进程测试夹具
 │   ├── ha/gate_lab.py               # 隔离网络、进程故障注入与双栈探针
+│   ├── ha/route_lab.py              # 双机路由选路、冲突与确认回执故障实验
 │   ├── linux_ha_gate.rs             # 暂停管理进程及换任后的实际转发
-│   └── linux_ha_routes.rs           # [HA 计划] 双机路由归属和恢复
+│   └── linux_ha_routes.rs           # Linux 双机静态路由归属与恢复验收
 └── docs/
     ├── architecture.md              # 项目整体架构
     ├── cli-style-evaluation.md      # CLI 选型与操作示例
@@ -93,7 +97,7 @@ flowchart TB
 | 服务与配置事务 `src/service.rs`、`src/transaction.rs` | 现有 `Manager` 串行处理配置请求。事务维护已确认版本、待确认版本和截止时间。新增读取编辑基线和有条件提交的服务请求。角色判断、冲突判定与超时回滚均由服务执行，CLI 退出后计时继续。[服务](../src/service.rs) · [版本状态](../src/transaction.rs) |
 | 存储 `src/store.rs` | 已实现目录锁、原子替换及目录同步。集群配置保存可移植的意图。ifindex、MAC、命名空间、安装结果和恢复日志由各节点保存。[本机存储](../src/store.rs) |
 | 静态路由 `src/routes/{mod,linux,recovery}.rs` | 已实现双栈单下一跳静态路由。模型按目的前缀和 metric 等字段校验，Linux 适配器读取各表、写入主表，恢复模块逐项核对和回滚。人工、内核、DHCP、RA 和动态协议安装的路由保留原管理权。[模型](../src/routes/mod.rs) · [Linux 适配](../src/routes/linux.rs) · [恢复](../src/routes/recovery.rs) |
-| 双机 `src/ha/` | **部分实现**。仲裁器串行记录任期与配置决定，节点持久暂存并通过本机 Unix socket 复制正文。CLI 支持无主引导和仲裁状态查询。在专属 Linux 命名空间可显式换任和重接备机，旧主由外侧端口隔离。内核负责执行候选许可的到期时间。节点协调器已接入无受管路由的配置提交、确认和回滚，能够在换任后沿用原截止时间并按请求标识查询结果。HA 静态路由的内核应用与恢复列入任务 6。接口和故障时序见[配置复制规格](superpowers/specs/2026-12-01-ha-config-replication-design.md)。 |
+| 双机 `src/ha/` | **部分实现**。仲裁器串行记录任期与配置决定，节点持久暂存并通过本机 Unix socket 复制正文。CLI 支持无主引导和仲裁状态查询。在专属 Linux 命名空间可显式换任和重接备机，旧主由外侧端口隔离。内核负责执行候选许可的到期时间。节点协调器接入双栈静态路由提交、确认和回滚。主备分别预检同名出口，在各自的内核中建立和回读受管条目。换任沿用原确认期限，冲突时保留外部条目并逐键报告。接口和故障时序见[配置复制规格](superpowers/specs/2026-12-01-ha-config-replication-design.md)。 |
 | 接口与动态路由 `src/interfaces/`、`src/protocols/` | **建议**。接口模块管理逻辑出口、管理员配置的地址与链路实况。协议模块配置 OSPFv2、OSPFv3、双栈 eBGP，并读取邻居和前缀状态。首轮建议比较 FRR 适配成本与 Rust 自研成本。采用 FRR 时由 zebra 安装动态路由，静态路由模块按自身所有权处理冲突。[FRR Zebra 文档](https://docs.frrouting.org/en/stable-10.4/zebra.html) |
 | 多线路 `src/wan/` | **建议**。以“线路 × IPv4/IPv6”为单位探测多个目标，按健康结果执行主备或按连接分担。前台配置定义策略，后台探测更新运行状态，执行器调整新连接可用出口。已有连接保留原出口和映射。物理线路已断时，其上已有连接可能中断。 |
 | 网关策略 `src/firewall/`、`src/nat/` | **建议**。分别编译双栈访问控制和 IPv4 NAT，在 Linux 的受管规则对象上执行并回读。与多 WAN 约定连接标记与出口归属。VIP 接管和会话同步可复用实验中的 Keepalived、conntrackd，产品级授权、同步降级告警和回切由 HA 管理。 |

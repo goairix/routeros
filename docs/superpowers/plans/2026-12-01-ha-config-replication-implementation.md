@@ -113,15 +113,15 @@ routeros --state-dir /tmp/routeros-lab-a status --request-id office-change
 
 从成功响应读取 `pending_id`。若编号为 1，可执行 `routeros --state-dir /tmp/routeros-lab-a confirm 1 --request-id office-confirm`。省略请求标识时，CLI 在发送前向 stderr 输出生成的标识并刷新。若最终回执丢失，使用该标识查询。重试时使用最初的参数和标识。换任后使用新主的状态目录，原确认截止时间继续生效。
 
-`verified` 表示最近一次核实仲裁状态的结果。`application`、`current_version` 和 `gate` 描述本节点，`request.applied_here` 表示本节点持有该版本完整应用过的证据，可以与当前版本不同。仲裁不可达且确认是否生效仍未知时，到最早期限关闭转发，保留本机配置。仲裁恢复后按持久决定核实并放行。显式包含 `routes` 的 HA 提交会报告路由执行器尚未就绪。
+`verified` 表示最近一次核实仲裁状态的结果。`application`、`current_version` 和 `gate` 描述本节点，`request.applied_here` 表示本节点持有该版本完整应用过的证据，可以与当前版本不同。仲裁不可达且确认是否生效仍未知时，到最早期限关闭转发，保留本机配置。仲裁恢复后按持久决定核实并放行。HA 模式下可运行 `routeros --state-dir DIR route show` 查看本节点的内核路由及受管标记。出现部分应用时，`status` 的 `node`、`route_phase` 和 `route_conflicts` 标出节点、日志阶段与受影响的路由。人工处理冲突后，在该节点运行 `routeros --state-dir DIR route reconcile`，按仲裁给出的目标重试恢复。
 
 ## 任务 6　接入本机路由日志、恢复和追平
 
-修改 `src/ha/node.rs`、`src/ha/replica.rs`、`src/service.rs`，复用 `src/routes/mod.rs` 及 `src/routes/recovery.rs` 的 `desired`、`prepare`、`apply`、`rollback` 和已有内核回读。HA 调用方传入仲裁版本和原期限，本机日志持久记录每步。任务 5 的协调器用可控执行器测试，本任务将真实 CLI 接到 Linux 执行器。接线完成前，真实路由提交须明确返回未就绪。
+由 `src/ha/node.rs` 编排，`src/ha/node/runtime.rs` 绑定本机入口，`src/ha/node/routes.rs` 复用 `src/routes/mod.rs` 及 `src/routes/recovery.rs` 的 `desired`、`prepare`、`apply`、`rollback` 和已有内核回读。HA 调用方传入仲裁版本和原期限，本机日志持久记录每步。任务 5 的协调器用可控执行器测试，本任务将真实 CLI 接到 Linux 执行器。
 
-- [ ] 新增 `tests/linux_ha_routes.rs`。两台路由器使用同名、不同 ifindex 的出口。分别从相同 `routes` 正文、有和无已验证所有权记录的两个快照引导空备机，核对实际路由与协议摘要。缺省继承逻辑集合，显式空列表只撤下自己的条目。同键外部路由即使属性相同也使整笔预检失败。
-- [ ] 双端先整批预检。对外变更前持久写本机意图，回读后标记进度。部分失败先关门，确定仲裁恢复目标后只恢复安全项。两端各自核实所属命名空间与接口身份。完整追平前备机不出具暂存回执。旧单机 `State::commit` 的编号和本地超时逻辑仅用于单机模式。
-- [ ] 测试仲裁器已确认、回执丢失、管理服务在原期限后重启。对 `status`、`route reconcile` 发起调用，用独立内核事件观察器证明从未撤下已确认条目。再测未确认、部分内核失败、外部改写及冲突处理后的重新提交。运行 `cargo test --locked --test linux_ha_routes -- --ignored --test-threads=1` 和现有 `linux_static_routes` 同参数用例，核对实际选路后提交。
+- [x] 新增 `tests/linux_ha_routes.rs`。两台路由器使用同名、不同 ifindex 的出口。分别从相同 `routes` 正文、有和无已验证所有权记录的两个快照引导空备机，核对实际路由与协议摘要。缺省继承逻辑集合，显式空列表只撤下自己的条目。同键外部路由即使属性相同也使整笔预检失败。
+- [x] 双端先整批预检。对外变更前持久写本机意图，回读后标记进度。部分失败先关门，确定仲裁恢复目标后只恢复安全项。两端各自核实所属命名空间与接口身份。完整追平前备机不出具暂存回执。旧单机 `State::commit` 的编号和本地超时逻辑仅用于单机模式。
+- [x] 测试仲裁器已确认、回执丢失、管理服务在原期限后重启。对 `status`、`route reconcile` 发起调用，用独立内核事件观察器证明从未撤下已确认条目。再测未确认、部分内核失败、外部改写及冲突处理后的重新提交。运行 `cargo test --locked --test linux_ha_routes -- --ignored --test-threads=1` 和现有 `linux_static_routes` 同参数用例，核对实际选路后提交。
 
 ## 任务 7　三进程验收与交付
 
@@ -154,3 +154,9 @@ routeros --state-dir /tmp/routeros-lab-a status --request-id office-change
   - 10 个协调器测试覆盖登记中断、准许回执延迟到过期、已发送和未送达的确认、超时前后的独立转发控制以及历史查询。自查复现并修复了旧主收到迟到确认后误报成功、最早期限处过早撤销，以及后续配置生效后历史查询丢失本机应用证据的问题。
   - Linux 用例 `node_cli_timed_configuration` 启动真实 A、B 与仲裁器进程。提交后停止发送 CLI 请求，直接从节点日志观察回滚。再次提交后结束 A 进程，B 在原截止时间内确认同一版本。随后在仲裁中断期间重启 B，用两族业务包核实转发保持关闭，仲裁恢复后回到已确认版本。A 离线时新的提交因未取得备机回执而失败。
   - 最终源码通过 macOS 54 个默认测试、Linux arm64 55 个默认测试，以及显式执行的 8 个 Linux 网络用例。两端严格 Clippy 和构建通过，macOS 的格式、文档构建及实验脚本格式检查通过。验证使用本机隔离命名空间。HA 静态路由内核写入和回读由任务 6 接入，PVE 整机接管时延另测。
+
+- **任务 6**　实现提交 `26f1589`，自查修复提交 `d91ae51`。主备分别用本机接口身份预检；备机追平已确认基线后才能出具暂存回执。两端分别记录自己的内核操作。用同一份含路由的旧配置引导时，只有具备经核实所有权的快照才产生受管路由。
+  - 两个节点的 `eth2` 使用不同 ifindex。通过 `ip route get` 核对 IPv4、IPv6 下一跳，待确认期间切换到 B 后仍沿用原期限。确认回执丢失、A 在原期限后重启时，独立的 `ip monitor route` 覆盖状态查询和恢复过程，两条已确认路由均未出现删除事件。另测未确认版本重启后等待仲裁、仲裁恢复后撤回双栈候选。
+  - 自查复现并修复了两处问题。备机同键冲突原先只在主机显示 EOF，现在提交方能看到备机名称和具体前缀。原主已发现 IPv4 被外部改写时，仲裁离线到期曾阻塞 IPv6 的安全回滚，现在能逐键恢复，保留外部条目，冲突解除后再放行。内核全量回读通过后才登记完整应用。
+  - 最终源码 `d91ae51` 通过 macOS 的 54 个默认测试及 Linux arm64 的 55 个默认测试。Linux 另显式串行通过 13 个隔离网络用例，包括 5 个 HA 路由、3 个 HA 门禁与 5 个既有单机路由用例。双平台构建、严格 Clippy、Rust 与 Python 格式检查及 Rust 文档构建通过。此前一次并行重编译替换了正在运行的旧测试程序，导致其子进程找不到可执行文件；上述最终验证在构建完成后串行运行网络套件。
+  - 本轮覆盖同一 Linux 内核内的独立命名空间和真实节点进程。第七项覆盖完整的三进程故障矩阵；跨 PVE 整机的 NAT 会话保持和 1 秒恢复目标另行验收。
