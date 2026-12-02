@@ -706,6 +706,11 @@ impl Manager {
     fn handle(&mut self, req: Request) -> Result<Reply> {
         let now = wall_ms()?;
         self.expire(now)?;
+        if let Request::Commit { config, .. } = &req
+            && let Err(e) = crate::protocols::ospf::unavailable(config, &["local"])
+        {
+            return Ok(Reply::Err(e.to_string()));
+        }
         let mut draft_routes = None;
         let mut explicit_addresses =
             matches!(&req,Request::Commit{config,..} if config.contains_key(address::KEY));

@@ -818,6 +818,10 @@ impl<P: Peers> Node<P> {
         let baseline = ConfigImage::decode(&base)?;
         let (config, addresses, want) = match proposal {
             Proposal::File(config) => {
+                crate::protocols::ospf::unavailable(
+                    &config,
+                    &[&self.name, lock(&self.replica)?.peer()],
+                )?;
                 let addr = if config.contains_key(crate::interfaces::address::KEY) {
                     Some(crate::interfaces::address::Intent::parse(&config)?)
                 } else {

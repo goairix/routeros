@@ -393,3 +393,23 @@ fn shell_tab_completes_commands_in_terminal() {
     assert!(status.success());
     assert_eq!(lab.ok(&["status"])["current_version"], 0);
 }
+
+#[test]
+fn ospf_model_rejects_unbound_backend_before_commit() {
+    let lab = Lab::new();
+    let path = lab.dir.join("ospf.json");
+    fs::write(&path, r#"{"protocols":{"format":1,"nodes":{"local":{"ospf":{"router_id":"192.0.2.1","interfaces":[]}}}}}"#).unwrap();
+    let result = lab.run(&[
+        "commit",
+        "--file",
+        path.to_str().unwrap(),
+        "--confirm-within",
+        "30s",
+    ]);
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("OSPF"),
+        "{result:?}"
+    );
+    assert!(lab.ok(&["status"])["pending_id"].is_null());
+}

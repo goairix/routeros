@@ -2,6 +2,7 @@
 pub mod ha;
 pub mod interfaces;
 mod iproute2;
+pub mod protocols;
 pub mod routes;
 pub mod service;
 pub mod store;

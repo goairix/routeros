@@ -113,6 +113,14 @@ fn listen_peer(endpoint: Endpoint, arb: PathBuf, namespace: String, replica: Sha
                     endpoint.receive(&mut stream, &t, |ticket, base, candidate| {
                         let baseline = ConfigImage::decode(base)?;
                         let candidate_image = ConfigImage::decode(candidate)?;
+                        if candidate_image.config.get("protocols").map(|v| v.get())
+                            != baseline.config.get("protocols").map(|v| v.get())
+                        {
+                            crate::protocols::ospf::unavailable(
+                                &candidate_image.config,
+                                &[&endpoint.node, &endpoint.peer],
+                            )?;
+                        }
                         let gate = local_gate(&namespace)?;
                         if registered(&arb)? != *ticket {
                             return Err(err("replication registration changed"));
