@@ -1,6 +1,7 @@
 """隔离的企业与两家运营商，分别核验线路上实际收到的 BGP 路由。"""
 import contextlib
 import json
+import subprocess
 from pathlib import Path
 import sys
 from updates import events
@@ -327,6 +328,175 @@ def transaction(root, stack):
     bgp(c, "router bgp 65010", "bgp router-id 192.0.2.99")
     assert c.commit(config, check=False).returncode
     assert "bgp router-id 192.0.2.99" in c.running("bgpd")
+
+
+def interrupted(root, stack):
+    """同时新增出口地址、OSPF、BGP；在 bgpd 写回执阶段终止进程，恢复原先的空版本。"""
+    c, _, _ = setup(root, stack)
+    c.daemon("ospfd")
+    c.ip("link", "add", "mix0", "type", "dummy")
+    c.ip("link", "set", "mix0", "up")
+    c.serve()
+    instance = {
+        "local_as": 65010,
+        "router_id": "192.0.2.30",
+        "neighbors": [
+            {
+                "address": "10.92.1.2",
+                "remote_as": 65021,
+                "import": [f"198.18.{n}.0/24" for n in range(48)],
+            }
+        ],
+    }
+    cfg = {
+        "protocols": {
+            "format": 1,
+            "nodes": {
+                "local": {
+                    "ospf": {"router_id": "192.0.2.30", "interfaces": []},
+                    "bgp": instance,
+                }
+            },
+        },
+        "interface_addresses": {
+            "format": 1,
+            "nodes": {"local": [{"dev": "mix0", "cidr": "10.92.1.1/24"}]},
+            "virtual": [],
+        },
+    }
+    path = c.root / "mixed.json"
+    path.write_text(json.dumps(cfg))
+    proc = subprocess.Popen(
+        [
+            standalone_lab.CLI,
+            "--state-dir",
+            c.state,
+            "commit",
+            "--file",
+            path,
+            "--confirm-within",
+            "30s",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    stack.callback(standalone_lab.stop, proc)
+
+    def progress():
+        assert proc.poll() is None, proc.communicate()
+        file = c.state / "state.json"
+        if not file.exists():
+            return False
+        b = json.loads(file.read_text()).get("routes", {}).get("bgp", {})
+        return len(b.get("observed", [])) > 4 and b.get("writing") is not None
+
+    wait(progress, 10)
+    standalone_lab.stop(c.processes["routeros"])
+    assert "10.92.1.1" in c.ip("addr", "show", "dev", "mix0").stdout
+    assert "ospf router-id" in c.running("ospfd")
+    c.serve()
+    wait(lambda: json.loads(c.cli("status").stdout)["pending_id"] is None)
+    assert "10.92.1.1" not in c.ip("addr", "show", "dev", "mix0").stdout
+    assert "router ospf" not in c.running("ospfd")
+    assert "ROS_BGP_" not in c.running("bgpd")
+    v = json.loads(c.commit(cfg, 30).stdout)["pending_id"]
+    c.cli("confirm", str(v))
+    assert "neighbor 10.92.1.2 remote-as 65021" in c.running("bgpd")
+    # 对端始终离线，正确应用的本机配置仍可确认。
+
+
+def interior(root, stack):
+    """以真正通过 OSPF 学到的企业前缀验证 bgpd 与 zebra 两个地址族的来源判定。"""
+    c, a, _ = setup(root, stack)
+    inside = Router(root, "inside", stack)
+    c.ip("link", "del", "lan0")
+    c.ip("link", "add", "lan0", "type", "veth", "peer", "name", "lan1")
+    c.ip("link", "set", "lan1", "netns", inside.ns)
+    for n, (r, dev) in enumerate(((c, "lan0"), (inside, "lan1")), 1):
+        r.ip("link", "set", dev, "up")
+        r.ip("addr", "add", f"192.0.2.{n}/24", "dev", dev)
+        r.ip("addr", "add", f"fd81:ca::{n}/64", "dev", dev, "nodad")
+        if r == inside:
+            r.daemon("zebra")
+        for daemon in ("ospfd", "ospf6d"):
+            r.daemon(daemon)
+    inside.ip("link", "add", "service0", "type", "dummy")
+    inside.ip("link", "set", "service0", "up")
+    prefixes = ("198.51.100.0/24", "2001:db8:81::/48")
+    inside.ip("addr", "add", "198.51.100.1/24", "dev", "service0")
+    inside.ip("addr", "add", "2001:db8:81::1/48", "dev", "service0", "nodad")
+    for daemon, section, enable in [
+        ("ospfd", "ospf", "ip ospf"),
+        ("ospf6d", "ospf6", "ipv6 ospf6"),
+    ]:
+        inside.vty(
+            daemon,
+            "configure terminal",
+            f"router {section}",
+            f"{section} router-id 192.0.2.2",
+            "exit",
+            "interface lan1",
+            f"{enable} area 0.0.0.0",
+            "exit",
+            "interface service0",
+            f"{enable} area 0.0.0.0",
+            f"{enable} passive",
+            "end",
+        )
+    instance = {
+        "router_id": "192.0.2.1",
+        "interfaces": [{"dev": "lan0", "area": "0.0.0.0", "passive": False}],
+    }
+    cfg = {
+        "protocols": {
+            "format": 1,
+            "nodes": {
+                "local": {
+                    "ospf": instance,
+                    "ospfv3": instance,
+                    "bgp": {
+                        "local_as": 65010,
+                        "router_id": "192.0.2.1",
+                        "neighbors": [
+                            {"address": h, "remote_as": 65021, "export": [p]}
+                            for h, p in zip(hosts(1, 2), prefixes)
+                        ],
+                    },
+                }
+            },
+        }
+    }
+    for r, dev in [(c, "lan0"), (inside, "lan1")]:
+        wait(
+            lambda: any(
+                addr.get("scope") == "link" and not addr.get("tentative")
+                for addr in json.loads(
+                    r.ip("-j", "-6", "addr", "show", "dev", dev).stdout
+                )[0]["addr_info"]
+            )
+        )
+    c.serve()
+    version = json.loads(c.commit(cfg, 30).stdout)["pending_id"]
+    c.cli("confirm", str(version))
+    for p, h in zip(prefixes, hosts(1, 1)):
+        family = "-6" if ":" in p else "-4"
+        try:
+            wait(
+                lambda: "proto ospf"
+                in c.ip(family, "route", "show", "exact", p).stdout,
+                85,
+            )
+        except TimeoutError:
+            print(
+                c.ip(family, "route", "show").stdout,
+                c.vty("ospfd", "show ip ospf neighbor").stdout,
+                c.vty("ospf6d", "show ipv6 ospf6 neighbor").stdout,
+            )
+            raise
+        wait(lambda: learned(a, p, h), 30)
+    inside.ip("link", "set", "service0", "down")
+    for p, h in zip(prefixes, hosts(1, 1)):
+        wait(lambda: not learned(a, p, h), 45)
 
 
 if __name__ == "__main__":

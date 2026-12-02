@@ -328,15 +328,15 @@ def forwarding(root, stack):
         r.ip("route", "add", "blackhole", "198.18.71.0/24", "metric", "71")
     for n, r in enumerate((a, b), 1):
         # 等待链路本地地址完成 DAD，避免把尚未就绪的接口作为有效输入。
-        def link_ready():
-            rows = json.loads(
-                r.ip("-j", "-6", "addr", "show", "dev", "transit0").stdout
-            )[0]["addr_info"]
+        def link_ready(dev):
+            rows = json.loads(r.ip("-j", "-6", "addr", "show", "dev", dev).stdout)[0][
+                "addr_info"
+            ]
             return any(
                 x.get("scope") == "link" and not x.get("tentative") for x in rows
             )
 
-        wait(link_ready)
+        wait(lambda: all(link_ready(dev) for dev in ("transit0", "lan0")))
         v = json.loads(
             r.commit(
                 config(f"192.0.2.{n}", [("transit0", False), ("lan0", True)]), 30

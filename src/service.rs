@@ -626,7 +626,7 @@ impl Manager {
         seconds: u64,
         now: u64,
         explicit_addresses: bool,
-        explicit_ospf: bool,
+        explicit_protocols: bool,
         draft_routes: Option<Vec<crate::routes::Route>>,
     ) -> Result<Reply> {
         let start = Instant::now();
@@ -694,7 +694,7 @@ impl Manager {
             records,
             &mut config,
             version,
-            explicit_ospf,
+            explicit_protocols,
             &want_addresses,
         ) {
             return Ok(Reply::Err(e.to_string()));
@@ -811,7 +811,7 @@ impl Manager {
     fn handle(&mut self, req: Request) -> Result<Reply> {
         let now = wall_ms()?;
         self.expire(now)?;
-        let mut explicit_ospf =
+        let mut explicit_protocols =
             matches!(&req,Request::Commit{config,..} if config.contains_key("protocols"));
         if let Request::Commit { config, .. } = &req
             && let Some(raw) = config.get("protocols")
@@ -925,7 +925,7 @@ impl Manager {
                 }
                 // 同一轮 handle 内比较基线并走原提交流程，中间没有其他写入者。
                 explicit_addresses = draft.addresses.is_some();
-                explicit_ospf = draft.protocols.is_some();
+                explicit_protocols = draft.protocols.is_some();
                 if let Some(p) = &draft.protocols
                     && let Err(e) = serde_json::value::to_raw_value(p)
                         .map_err(Error::other)
@@ -1044,7 +1044,7 @@ impl Manager {
         }
         let start = Instant::now();
         if let Request::Commit { config, .. } = &req
-            && (explicit_ospf
+            && (explicit_protocols
                 || explicit_addresses
                 || config.contains_key("routes")
                 || self.state.routes.is_some())
@@ -1057,7 +1057,7 @@ impl Manager {
                 seconds,
                 now,
                 explicit_addresses,
-                explicit_ospf,
+                explicit_protocols,
                 draft_routes,
             );
             if self.state.routes.is_none() {
@@ -1241,7 +1241,7 @@ pub fn serve(dir: &Path) -> Result<()> {
     }
     let mut manager = Manager::open(dir)?;
     let rx = listen(dir, &manager.store)?;
-    let mut next_ospf = Instant::now();
+    let mut next_protocol_check = Instant::now();
     loop {
         manager.expire(wall_ms()?)?;
         let monitoring = manager
@@ -1250,7 +1250,7 @@ pub fn serve(dir: &Path) -> Result<()> {
             .as_ref()
             .is_some_and(|r| r.ospf.is_some() || r.bgp.is_some())
             && manager.route_error.is_none();
-        if monitoring && Instant::now() >= next_ospf {
+        if monitoring && Instant::now() >= next_protocol_check {
             let pending = manager
                 .state
                 .routes
@@ -1260,7 +1260,7 @@ pub fn serve(dir: &Path) -> Result<()> {
             if pending || manager.state.pending.is_none() {
                 manager.refresh_protocols(pending)?;
             }
-            next_ospf = Instant::now() + Duration::from_secs(1);
+            next_protocol_check = Instant::now() + Duration::from_secs(1);
         }
         let job = match manager.budget {
             Some((start, total)) => {
@@ -1277,7 +1277,8 @@ pub fn serve(dir: &Path) -> Result<()> {
                 }
             }
             None if monitoring => {
-                match rx.recv_timeout(next_ospf.saturating_duration_since(Instant::now())) {
+                match rx.recv_timeout(next_protocol_check.saturating_duration_since(Instant::now()))
+                {
                     Ok(job) => job,
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(e) => return Err(Error::other(e)),

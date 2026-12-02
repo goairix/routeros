@@ -70,3 +70,15 @@ fn ebgp_transaction() {
 fn ebgp_forwarding() {
     service_case("forwarding");
 }
+
+#[test]
+#[ignore = "requires Linux namespaces and FRR 8.4.4"]
+fn ebgp_interrupted_mixed_transaction() {
+    service_case("interrupted");
+}
+
+#[test]
+#[ignore = "requires Linux namespaces and FRR 8.4.4"]
+fn ebgp_ospf_supporting_paths() {
+    service_case("interior");
+}
