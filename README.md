@@ -62,3 +62,7 @@ PVE 上已有 NAT 连接保持等组件实验记录。整机自动接管、1 秒
 - [整体架构、代码目录树与数据流](docs/architecture.md)
 - [CLI 风格、命令示例与草稿语义](docs/cli-style-evaluation.md)
 - [双机配置复制与限时回滚设计](docs/superpowers/specs/2026-12-01-ha-config-replication-design.md)
+
+## 许可证
+
+本项目采用 [MIT 许可证](LICENSE)。
