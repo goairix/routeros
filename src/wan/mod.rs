@@ -228,3 +228,7 @@ mod tests {
         assert_eq!(parse(json!({"wan":{"format":1}})).unwrap(), Edit::Clear);
     }
 }
+
+pub mod health;
+#[cfg(target_os = "linux")]
+pub mod probe;
