@@ -6,6 +6,7 @@ rust-version = "1.89"
 
 [dependencies]
 ring = "0.17.14"
+rustyline = { version = "17.0.2", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 

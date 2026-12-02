@@ -339,13 +339,34 @@ fn shell_edits_private_normalized_routes_and_stops_on_script_errors() {
         2
     );
     assert!(diff.contains("没有未提交的变更"));
-    let help = shell("configure\nset routing static 2001:db8::/64 ?\n");
+    let help = shell("configure\nset\trouting\tstatic 2001:db8::/64 ?\n");
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("metric N"));
+    let abbreviated = shell("configu\t\n");
+    assert!(!abbreviated.status.success());
+    assert!(!String::from_utf8_lossy(&abbreviated.stdout).contains("router>"));
     let bad = shell(
         "configure\nset routing static 192.0.2.1/24 metric 1 dev wan0\ncommit --confirm-within 10s\n",
     );
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid network"));
+    assert_eq!(lab.ok(&["status"])["current_version"], 0);
+}
+
+/// 真实的 Tab 键必须经过终端行编辑器；管道输入另由脚本用例覆盖。
+#[test]
+#[ignore = "requires python3 and a Unix pseudo-terminal"]
+fn shell_tab_completes_commands_in_terminal() {
+    let lab = Lab::new();
+    let status = Command::new("python3")
+        .args([
+            "-B",
+            "tests/cli/completion.py",
+            env!("CARGO_BIN_EXE_routeros"),
+        ])
+        .arg(&lab.dir)
+        .status()
+        .unwrap();
+    assert!(status.success());
     assert_eq!(lab.ok(&["status"])["current_version"], 0);
 }

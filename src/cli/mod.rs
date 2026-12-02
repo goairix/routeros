@@ -1,14 +1,19 @@
 //! VyOS 风格的静态路由编辑终端。每个 shell 在内存中保存自己的配置基线和草稿。
+//! 交互终端按当前模式补全命令，管道按完整命令逐行执行。
 //! 运行态查询与提交走 Unix socket。服务端负责核对版本、任期和内核所有权，并执行限时回滚。
 
+mod completion;
+
 use crate::{call_cli, parse_seconds};
+use completion::{Commands, SET_DIRECT, SET_VIA};
 use routeros::{
     routes::Route,
     service::{self, EditBase, Request, RouteDraft},
 };
+use rustyline::{CompletionType, Config, Editor, error::ReadlineError, history::DefaultHistory};
 use std::{
     collections::BTreeMap,
-    io::{self, BufRead, Error, IsTerminal, Result, Write},
+    io::{self, Error, IsTerminal, Result, Write},
     path::Path,
 };
 
@@ -93,54 +98,47 @@ impl Draft {
     }
 }
 
-const OPERATIONS: &[&str] = &[
-    "configure",
-    "show route",
-    "show status",
-    "show ha",
-    "show transaction --request-id ID",
-    "confirm ID",
-    "exit",
-];
-const SET_ROUTE: &str = "set routing static PREFIX metric N [via ADDRESS] dev INTERFACE";
-const CONFIGURATION: &[&str] = &[
-    SET_ROUTE,
-    "delete routing static PREFIX metric N",
-    "compare",
-    "commit --confirm-within 30s",
-    "confirm ID",
-    "discard",
-    "run show route",
-    "run show status",
-    "run show ha",
-    "run show transaction --request-id ID",
-    "exit",
-];
-
 /// 终端内可修正输入错误；脚本遇错立即退出，避免误提交前面输入的部分草稿。
 pub(super) fn shell(dir: &Path) -> Result<()> {
     let stdin = io::stdin();
     let interactive = stdin.is_terminal();
-    let mut input = stdin.lock();
-    let mut out = io::stdout().lock();
+    let mut out = io::stdout();
+    let mut editor = if interactive && out.is_terminal() {
+        let config = Config::builder()
+            .completion_type(CompletionType::List)
+            .completion_show_all_if_ambiguous(true)
+            .build();
+        Some(Editor::<Commands, DefaultHistory>::with_config(config).map_err(Error::other)?)
+    } else {
+        None
+    };
     let mut draft = None;
     let mut line = String::new();
     loop {
-        if interactive {
-            write!(
-                out,
-                "{}",
-                if draft.is_some() {
-                    "router(config)> "
-                } else {
-                    "router> "
-                }
-            )?;
-        }
+        let prompt = if draft.is_some() {
+            "router(config)> "
+        } else {
+            "router> "
+        };
         out.flush()?;
-        line.clear();
-        if input.read_line(&mut line)? == 0 {
-            return Ok(());
+        if let Some(editor) = &mut editor {
+            editor.set_helper(Some(Commands::for_mode(draft.is_some())));
+            line = match editor.readline(prompt) {
+                Ok(line) => line,
+                Err(ReadlineError::Eof) => return Ok(()),
+                // Ctrl-C 取消当前输入；此前逐条编辑的草稿仍属于这个会话。
+                Err(ReadlineError::Interrupted) => continue,
+                Err(err) => return Err(Error::other(err)),
+            };
+        } else {
+            if interactive {
+                write!(out, "{prompt}")?;
+                out.flush()?;
+            }
+            line.clear();
+            if stdin.read_line(&mut line)? == 0 {
+                return Ok(());
+            }
         }
         let words: Vec<_> = line.split_whitespace().collect();
         match command(dir, &mut draft, &words, &mut out) {
@@ -159,28 +157,7 @@ fn command(
     out: &mut impl Write,
 ) -> Result<bool> {
     if let [prefix @ .., "?"] = words {
-        let commands = if draft.is_some() {
-            CONFIGURATION
-        } else {
-            OPERATIONS
-        };
-        // 命令路径匹配后允许已填写的参数，例如输入目的前缀后仍可查看 metric 和出口语法。
-        let mut found = false;
-        for syntax in commands {
-            let mut path = syntax
-                .split_whitespace()
-                .take_while(|s| !s.starts_with(char::is_uppercase));
-            if prefix
-                .iter()
-                .all(|word| path.next().is_none_or(|part| part == *word))
-            {
-                writeln!(out, "{syntax}")?;
-                found = true;
-            }
-        }
-        if !found {
-            return Err(Error::other("未知命令路径，输入 ? 列出当前模式的命令"));
-        }
+        Commands::for_mode(draft.is_some()).help(prefix, out)?;
         return Ok(false);
     }
     match words {
@@ -218,7 +195,7 @@ fn command(
                     let (via, dev) = match path {
                         ["dev", dev] => (None, *dev),
                         ["via", ip, "dev", dev] => (Some(ip.parse().map_err(Error::other)?), *dev),
-                        _ => return Err(Error::other(SET_ROUTE)),
+                        _ => return Err(Error::other(format!("{SET_DIRECT}\n{SET_VIA}"))),
                     };
                     let mut r = Route {
                         destination: destination.to_string(),

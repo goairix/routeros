@@ -1,0 +1,163 @@
+//! 当前模式的命令语法供 Tab 和上下文帮助共用。候选只取自固定关键字，无需查询服务或改动草稿。
+
+use rustyline::{
+    Context, Helper, Result as LineResult,
+    completion::{Completer, Pair},
+    highlight::Highlighter,
+    hint::Hinter,
+    validate::Validator,
+};
+use std::{
+    collections::BTreeSet,
+    io::{Error, Result, Write},
+    str::SplitWhitespace,
+};
+
+const OPERATIONS: &[&str] = &[
+    "configure",
+    "show route",
+    "show status",
+    "show ha",
+    "show transaction --request-id ID",
+    "confirm ID",
+    "exit",
+];
+
+pub(super) const SET_DIRECT: &str = "set routing static PREFIX metric N dev INTERFACE";
+pub(super) const SET_VIA: &str = "set routing static PREFIX metric N via ADDRESS dev INTERFACE";
+const CONFIGURATION: &[&str] = &[
+    SET_DIRECT,
+    SET_VIA,
+    "delete routing static PREFIX metric N",
+    "compare",
+    "commit --confirm-within SECONDSs",
+    "confirm ID",
+    "discard",
+    "run show route",
+    "run show status",
+    "run show ha",
+    "run show transaction --request-id ID",
+    "exit",
+];
+
+/// 大写开头的词由管理员填写，例如 IPv6 前缀或限时提交的秒数。
+fn parameter(word: &str) -> bool {
+    word.starts_with(|c: char| c.is_ascii_uppercase())
+}
+
+/// 消耗光标前已输入的完整词，返回此分支尚可输入的部分。
+fn remaining<'a>(syntax: &'a str, words: &[&str]) -> Option<SplitWhitespace<'a>> {
+    let mut rest = syntax.split_whitespace();
+    for word in words {
+        let expected = rest.next()?;
+        if !parameter(expected) && expected != *word {
+            return None;
+        }
+    }
+    Some(rest)
+}
+
+/// 帮助和补全只遍历当前模式允许的语法。命令执行仍以服务及解析器的完整校验为准。
+pub(super) struct Commands(&'static [&'static str]);
+
+impl Commands {
+    pub(super) fn for_mode(config: bool) -> Self {
+        Self(if config { CONFIGURATION } else { OPERATIONS })
+    }
+
+    pub(super) fn help(&self, prefix: &[&str], out: &mut impl Write) -> Result<()> {
+        let mut found = false;
+        for syntax in self.0.iter().filter(|s| remaining(s, prefix).is_some()) {
+            writeln!(out, "{syntax}")?;
+            found = true;
+        }
+        if !found {
+            return Err(Error::other("未知命令路径，输入 ? 列出当前模式的命令"));
+        }
+        Ok(())
+    }
+
+    fn candidates(&self, line: &str, pos: usize) -> (usize, Vec<Pair>) {
+        let (before, after) = line.split_at(pos);
+        let typed = before.rsplit(char::is_whitespace).next().unwrap_or("");
+        let start = pos - typed.len();
+        let path: Vec<_> = before[..start].split_whitespace().collect();
+        let suffix = after.split(char::is_whitespace).next().unwrap_or("");
+        let words: BTreeSet<_> = self
+            .0
+            .iter()
+            .filter_map(|s| remaining(s, &path)?.next())
+            .filter(|s| !parameter(s))
+            .collect();
+        let candidates = words
+            .into_iter()
+            .filter_map(|word| {
+                // 行编辑器只替换到光标处；已有的后缀和下一个参数必须各保留一次。
+                let replacement = word.strip_suffix(suffix)?;
+                if !replacement.starts_with(typed) {
+                    return None;
+                }
+                Some(Pair {
+                    display: word.to_owned(),
+                    replacement: if after.is_empty() {
+                        format!("{replacement} ")
+                    } else {
+                        replacement.to_owned()
+                    },
+                })
+            })
+            .collect();
+        (start, candidates)
+    }
+}
+
+impl Completer for Commands {
+    type Candidate = Pair;
+    fn complete(&self, line: &str, pos: usize, _: &Context<'_>) -> LineResult<(usize, Vec<Pair>)> {
+        Ok(self.candidates(line, pos))
+    }
+}
+impl Hinter for Commands {
+    type Hint = String;
+}
+impl Highlighter for Commands {}
+impl Validator for Commands {}
+impl Helper for Commands {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completes_only_keywords_in_the_selected_mode_and_preserves_cursor_suffix() {
+        let candidates = |config, line: &str, pos| {
+            let (start, matches) = Commands::for_mode(config).candidates(line, pos);
+            (
+                start,
+                matches
+                    .into_iter()
+                    .map(|p| p.replacement)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(candidates(false, "con", 3).1, ["configure ", "confirm "]);
+        assert_eq!(candidates(true, "con", 3).1, ["confirm "]);
+        let route = "set routing static 2001:db8::/64 metric 50 ";
+        assert_eq!(candidates(true, route, route.len()).1, ["dev ", "via "]);
+        for line in [
+            "set routing static ",
+            "commit --confirm-within ",
+            "confirm ",
+            "run show invalid ",
+        ] {
+            assert!(candidates(true, line, line.len()).1.is_empty(), "{line}");
+        }
+        // 光标前有全角空格，切片使用字节偏移；现有词尾、分隔符和后续参数原样保留。
+        let line = "run　shw route";
+        assert_eq!(
+            candidates(true, line, "run　sh".len()),
+            ("run　".len(), vec!["sho".to_owned()])
+        );
+        assert_eq!(candidates(true, "run sh route", 6).1, ["show"]);
+    }
+}
