@@ -1,6 +1,6 @@
 # 企业路由 CLI 风格选型
 
-**已确定首版交互 CLI 采用 VyOS 风格的配置树**。2026-12-02 经 HITL 选定 `set`、`delete`、`compare` 为编辑与审阅的主要操作。运维人员可用 `show` 看实况，进入 `configure` 后编辑私有草稿。配置提交、按版本确认、超时在线回滚和双机接管遵循 RouterOS 的事务规则。已有 JSON 文件命令仍是脚本入口。静态路由的交互入口为 `routeros --state-dir DIR shell`。[项目代码架构](architecture.md)
+**已确定首版交互 CLI 采用 VyOS 风格的配置树**。2026-12-02 经 HITL 选定 `set`、`delete`、`compare` 为编辑与审阅的主要操作。运维人员可用 `show` 看实况，进入 `configure` 后编辑私有草稿。配置提交、按版本确认、超时在线回滚和双机接管遵循 RouterOS 的事务规则。已有 JSON 文件命令仍是脚本入口。静态路由与接口地址的交互入口为 `routeros --state-dir DIR shell`。[项目代码架构](architecture.md)
 
 选型用同一个工作场景衡量：远程添加一条企业网段的静态路由，确认出口正确后保留变更，失联时自动恢复，换主后能查清这笔请求的结果。优先考虑误改风险、与当前事务模型的匹配程度，其次考虑网工入门成本和脚本维护成本。目前没有首批客户指定要迁移的厂商脚本。下表的产品行为来自官方文档，项目适配和培训成本属于工程判断。
 
@@ -54,3 +54,33 @@ macOS 和 Linux 伪终端用真实按键检查了候选列表、路由路径补�
 2. 用文件和交互命令分别提交等价的双栈静态路由，在独立 Linux 查询中得到相同的受管集合、出口与 metric。已有脚本的 JSON 标准输出、退出码和数字版 `confirm ID` 继续通过原有测试。
 3. 限时提交后关闭终端。单机到期自动恢复。双机接管后可从新主按原版本确认，无人确认则到期取回原配置。状态查询可区分“仲裁器已确认”和“本机尚未完整应用”。
 4. 对一位熟悉华为或 Cisco 的运维人员，给出同一目标网段、下一跳和出口，请其仅靠内置帮助完成添加、核对与撤销，记录误操作和所需提示。该结果用于决定是否值得增加常用查询别名。
+
+## 配置节点地址与共享网关
+
+在单机的 `routeros --state-dir DIR shell` 中，可以把接口地址和依赖它的路由放进同一份草稿。下面假设出口名为 `wan0`，`198.18.0.254` 是该实验网络上的下一跳。
+
+```text
+configure
+set interfaces wan0 address 198.18.0.1/24
+set interfaces wan0 address 2001:db8:8::1/64
+set routing static 203.0.113.0/24 metric 42 via 198.18.0.254 dev wan0
+compare
+commit --confirm-within 30s
+run show interfaces wan0
+```
+
+在原期限内使用 `confirm ID`，其中 `ID` 取本次提交返回的待确认版本。删除地址使用相同路径，例如 `delete interfaces wan0 address 198.18.0.1/24`。若仍有路由依赖该地址，在同一草稿中撤下依赖路由。外部修改造成冲突时，先用 `show status` 和 `show interfaces wan0` 核对具体条目。处理现场后用批处理命令 `routeros --state-dir DIR route reconcile` 继续恢复。
+
+双机在当前主机的 shell 中显式指定逻辑节点。下例假设引导时选用节点名 `A` 和 `B`，两端均有接口 `lan0`。
+
+```text
+configure
+set nodes A interfaces lan0 address 192.0.2.10/24
+set nodes B interfaces lan0 address 192.0.2.11/24
+set ha virtual-address 192.0.2.1/24 dev lan0
+set ha virtual-address 2001:db8:1::1/64 dev lan0
+compare
+commit --confirm-within 30s
+```
+
+文件入口使用 `interface_addresses`。节点和 VIP 两个集合都要提供，省略整个字段会继承已受管地址。单机文件中使用节点键 `local` 和空的 `virtual` 数组。执行 `routeros --state-dir DIR interface address check --file FILE` 可在指定节点读取现场预检。双机正式提交时还会向备机取得持久回执。同一 IP 已占用且前缀或设备不同会报告冲突，需要先安全撤下旧地址后再提交新归属。[完整 JSON 示例与配置语义](superpowers/plans/2026-12-02-interface-addresses-implementation.md)
