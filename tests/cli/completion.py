@@ -65,6 +65,8 @@ try:
         expect(b"router> exit ")
         assert shell.poll() is None
         os.write(master, b"\r")
+        # macOS 行编辑器用 TCSADRAIN 恢复终端，父进程须读完回显再等待子进程退出。
+        expect(b"\n")
         assert shell.wait(timeout=4) == 0
         restored = termios.tcgetattr(slave)
         # macOS 返回规范模式时可设置内核管理的 PENDIN（待处理输入）。
