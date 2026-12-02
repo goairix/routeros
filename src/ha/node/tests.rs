@@ -117,6 +117,21 @@ impl Peers for Fake {
 }
 struct TestGate(Rc<Cell<Option<u64>>>, Rc<Cell<bool>>);
 impl Gate for TestGate {
+    fn session_state(&self) -> Result<(std::collections::BTreeSet<std::net::IpAddr>, SessionMode)> {
+        Ok((Default::default(), SessionMode::Blocked))
+    }
+    fn sessions(
+        &self,
+        peers: &std::collections::BTreeSet<std::net::IpAddr>,
+        _: SessionMode,
+    ) -> Result<()> {
+        assert!(peers.is_empty());
+        Ok(())
+    }
+    fn reset_sessions(&self, peers: &std::collections::BTreeSet<std::net::IpAddr>) -> Result<()> {
+        assert!(peers.is_empty());
+        Ok(())
+    }
     fn connected(&self) -> Result<bool> {
         Ok(true)
     }

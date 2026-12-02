@@ -295,3 +295,9 @@ pub fn read_peer(binding: &Binding, peer: std::net::IpAddr) -> Result<Value> {
     }
     Ok(v)
 }
+
+/// 在内核双向封锁期间硬复位受管邻居，关掉任何仍装有旧 UPDATE 的 socket。
+pub(crate) fn reset_peer(binding: &Binding, peer: std::net::IpAddr) -> Result<()> {
+    binding.session("bgpd")?.cmd(&format!("clear bgp {peer}"))?;
+    Ok(())
+}

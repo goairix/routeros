@@ -128,6 +128,7 @@ pub(crate) enum Reply {
         Option<std::net::IpAddr>,
         Option<Box<crate::protocols::bgp::recovery::Records>>,
         u64,
+        Option<(crate::ha::authority::Role, bool)>,
     ),
     #[serde(skip)]
     OspfView(
@@ -302,8 +303,15 @@ fn accept_clients(listener: UnixListener, jobs: Sender<Job>, node: Option<String
                         )
                         .map(Reply::Ok);
                     }
-                    Reply::BgpView(peer, d, p, v) => {
-                        return protocols::bgp_view(peer, d, p.as_deref(), v).map(Reply::Ok);
+                    Reply::BgpView(peer, d, p, v, grant) => {
+                        let mut result = protocols::bgp_view(peer, d, p.as_deref(), v)?;
+                        if let Some((role, permitted)) = grant {
+                            result["role"] = json!(role);
+                            if !permitted {
+                                result["publish_permitted"] = json!(false);
+                            }
+                        }
+                        return Ok(Reply::Ok(result));
                     }
                     Reply::OspfView(f, d, p, v) => {
                         return protocols::view(f, d, p.as_deref(), v).map(Reply::Ok);
@@ -833,6 +841,7 @@ impl Manager {
                         .and_then(|r| r.bgp.clone())
                         .map(Box::new),
                     self.state.active().id,
+                    None,
                 ));
             }
             Request::OspfShow {

@@ -22,6 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod bgp;
 mod protocols;
 mod routes;
 mod runtime;
@@ -44,8 +45,22 @@ trait Peers {
     fn gate(&self, term: u64) -> Result<Box<dyn Gate>>;
     fn standby_gate(&self) -> Result<Box<dyn Gate>>;
 }
+/// TCP 会话权限只由节点门禁管理。候选主机的 Forwarding 与转发共享内核过期元素。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SessionMode {
+    Blocked,
+    Listening,
+    Forwarding,
+}
 /// 一次应用期间独占门禁；准备许可与最终放行之间可以安全写入和回读。
 trait Gate {
+    fn session_state(&self) -> Result<(std::collections::BTreeSet<std::net::IpAddr>, SessionMode)>;
+    fn sessions(
+        &self,
+        peers: &std::collections::BTreeSet<std::net::IpAddr>,
+        mode: SessionMode,
+    ) -> Result<()>;
+    fn reset_sessions(&self, peers: &std::collections::BTreeSet<std::net::IpAddr>) -> Result<()>;
     fn close(&self) -> Result<()>;
     /// 读回独占接线与实际放行规则；节点端仍持有旧任期不代表外侧端口仍接通。
     fn connected(&self) -> Result<bool>;
@@ -288,7 +303,10 @@ impl<P: Peers> Node<P> {
     }
     /// 最终回读发现漂移时立即关门，并留下未完整应用的证据给后续恢复。
     fn verify_active(&mut self, id: ImageRef, gate: &dyn Gate) -> Result<()> {
-        if let Err(error) = self.readback(id) {
+        if let Err(error) = self
+            .readback(id)
+            .and_then(|()| self.bgp_ready(id, true, gate))
+        {
             self.open = None;
             gate.close()?;
             self.last_error = Some(error.to_string());
@@ -418,6 +436,18 @@ impl<P: Peers> Node<P> {
         }
         // 全量回读失败时保留 applying，不能把部分结果写入历史成功记录。
         self.readback(id)?;
+        if image.local_bgp(&self.name).is_some()
+            || self.log.routes.as_ref().is_some_and(|r| r.bgp.is_some())
+        {
+            return Ok(());
+        }
+        self.finish_apply(id)
+    }
+    /// 正文和受管会话都完成后才向复制接收者发布版本。
+    fn finish_apply(&mut self, id: ImageRef) -> Result<()> {
+        if self.log.applying.is_none() && self.log.applied == Some(id) {
+            return Ok(());
+        }
         self.save(|s| {
             s.history.insert(id.version, id.digest);
             s.applied = Some(id);
@@ -441,11 +471,19 @@ impl<P: Peers> Node<P> {
             && early.is_none_or(|e| Instant::now() < e)
             && gate.active(early.map(|_| id.version))?
             && self.readback(id).is_ok()
+            && self.bgp_ready(id, true, &*gate).is_ok()
         {
             return Ok(());
         }
+        // 同一任期和正文的定时器收紧或确认，只改变内核许可。健康会话无需重新协商。
+        let continuous = self.open.is_some_and(|(term, prior, end)| {
+            term == d.role.term && prior == id && end.is_none_or(|e| Instant::now() < e)
+        }) && self.log.routes.as_ref().is_some_and(|r| r.bgp.is_some())
+            && gate.active(self.open.and_then(|(_, _, end)| end.map(|_| id.version)))?
+            && self.bgp_ready(id, true, &*gate).is_ok();
         self.open = None;
         gate.close()?;
+        let peers = self.block_bgp(&*gate, self.instance(id)?.as_ref())?;
         if let Some(end) = early {
             gate.prepare(d.role.term, id.version, end)?;
         }
@@ -461,6 +499,15 @@ impl<P: Peers> Node<P> {
         if !gate.active(end.map(|_| id.version))? {
             gate.close()?;
             return Err(err("forwarding gate readback differs"));
+        }
+        let bgp = if continuous {
+            gate.sessions(&peers, SessionMode::Forwarding)
+        } else {
+            self.apply_bgp(id, d, &*gate, &peers, true, false)
+        };
+        if let Err(e) = bgp.and_then(|()| self.finish_apply(id)) {
+            gate.close()?;
+            return Err(e);
         }
         self.open = Some((d.role.term, id, end));
         Ok(())
@@ -515,8 +562,16 @@ impl<P: Peers> Node<P> {
         self.open = None;
         gate.close()?;
         if Instant::now() >= b.late && gate.connected()? && self.log.intent.is_none() {
+            let peers = self.block_bgp(&*gate, self.instance(d.confirmed)?.as_ref())?;
             self.apply(d.confirmed, &d, &*gate, true)?;
             gate.release(d.role.term, None)?;
+            if let Err(e) = self
+                .apply_bgp(d.confirmed, &d, &*gate, &peers, true, true)
+                .and_then(|()| self.finish_apply(d.confirmed))
+            {
+                gate.close()?;
+                return Err(e);
+            }
             self.open = Some((d.role.term, d.confirmed, None));
         }
         Ok(())
@@ -556,7 +611,14 @@ impl<P: Peers> Node<P> {
             {
                 return Ok(());
             }
-            if self.log.applied != Some(d.confirmed)
+            let check_bgp = self.log.routes.as_ref().is_some_and(|r| r.bgp.is_some())
+                || self.instance(d.confirmed)?.is_some();
+            let bgp_ready = !check_bgp
+                || self
+                    .bgp_ready(d.confirmed, false, &*self.io.standby_gate()?)
+                    .is_ok();
+            if !bgp_ready
+                || self.log.applied != Some(d.confirmed)
                 || self.log.applying.is_some()
                 || self.readback(d.confirmed).is_err()
                 || self.log.routes.as_ref().is_some_and(|r| {
@@ -571,7 +633,10 @@ impl<P: Peers> Node<P> {
                     return Err(err("standby target changed"));
                 }
                 gate.close()?;
+                let peers = self.block_bgp(&*gate, self.instance(d.confirmed)?.as_ref())?;
                 self.apply(d.confirmed, &d, &*gate, false)?;
+                self.apply_bgp(d.confirmed, &d, &*gate, &peers, false, false)?;
+                self.finish_apply(d.confirmed)?;
             }
             return self.finish_stage();
         }
@@ -675,6 +740,7 @@ impl<P: Peers> Node<P> {
             "gate":if self.open.is_some_and(|(_,_,e)|e.is_none_or(|e|Instant::now()<e)){"open"}else{"closed"},
             "route_phase":self.log.routes.as_ref().and_then(|r|r.journal.as_ref()).map(|j|j.phase),
             "route_conflicts":issues,
+            "bgp_state":self.log.routes.as_ref().and_then(|r|r.bgp.as_ref()).map(|b|b.target()),
             "ospf_state":self.log.routes.as_ref().and_then(|r|r.ospf.as_ref()),
             "address_state":self.log.routes.as_ref().and_then(|r|r.addresses.as_ref()),
             "conflicts":self.fault.as_ref().or(self.last_error.as_ref()).into_iter().collect::<Vec<_>>(),"unresolved_request":self.log.intent.as_ref().map(|op|&op.id)})
@@ -939,6 +1005,12 @@ impl<P: Peers> Node<P> {
             caller: d.role.clone(),
             receipt,
         };
+        // 注册尚可取消。切断原会话后才能激活限时正文，进程停顿也无法继续使用永久许可。
+        if baseline.local_bgp(&self.name).is_some() || candidate.local_bgp(&self.name).is_some() {
+            let gate = self.io.gate(d.role.term)?;
+            self.block_bgp(&*gate, candidate.local_bgp(&self.name))?;
+            self.open = None;
+        }
         self.intent(id, activate.clone())?;
         self.io.decide(activate).map_err(unknown)?;
         self.tick().map_err(unknown)?;

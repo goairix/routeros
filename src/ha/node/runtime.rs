@@ -65,6 +65,19 @@ fn local_gate(namespace: &str) -> Result<Box<dyn Gate>> {
 }
 #[cfg(target_os = "linux")]
 impl Gate for crate::ha::gate::ForwardGate {
+    fn session_state(&self) -> Result<(std::collections::BTreeSet<std::net::IpAddr>, SessionMode)> {
+        self.session_state()
+    }
+    fn sessions(
+        &self,
+        peers: &std::collections::BTreeSet<std::net::IpAddr>,
+        mode: SessionMode,
+    ) -> Result<()> {
+        self.sessions(peers, mode)
+    }
+    fn reset_sessions(&self, peers: &std::collections::BTreeSet<std::net::IpAddr>) -> Result<()> {
+        self.reset_sessions(peers)
+    }
     fn connected(&self) -> Result<bool> {
         self.connected()
     }
@@ -114,7 +127,19 @@ fn listen_peer(endpoint: Endpoint, arb: PathBuf, namespace: String, replica: Sha
                         let baseline = ConfigImage::decode(base)?;
                         let candidate_image = ConfigImage::decode(candidate)?;
                         candidate_image.validate_members(&endpoint.node, &endpoint.peer)?;
-                        let gate = local_gate(&namespace)?;
+                        // 健康备机也会短暂持锁读取会话门禁。等待该只读轮次结束后再预检同一注册。
+                        let until = Instant::now() + Duration::from_millis(600);
+                        let gate = loop {
+                            match local_gate(&namespace) {
+                                Err(e)
+                                    if e.kind() == std::io::ErrorKind::AddrInUse
+                                        && Instant::now() < until =>
+                                {
+                                    std::thread::sleep(Duration::from_millis(10))
+                                }
+                                result => break result?,
+                            }
+                        };
                         if registered(&arb)? != *ticket {
                             return Err(err("replication registration changed"));
                         }
@@ -237,6 +262,37 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
                     node.log.routes.clone().map(Box::new),
                 ));
             }
+            if let Request::BgpShow { peer, destination } = r {
+                let d = node.sample()?;
+                let id = node
+                    .log
+                    .applied
+                    .ok_or_else(|| err("BGP image not applied"))?;
+                let mut permitted = false;
+                if d.role.owner.as_ref() == Some(&node.name)
+                    && node.open.is_some_and(|(term, target, end)| {
+                        term == d.role.term
+                            && target == id
+                            && end.is_none_or(|e| Instant::now() < e)
+                    })
+                {
+                    let gate = node.io.gate(d.role.term)?;
+                    permitted = gate.active(Node::<Local>::pending(&d).map(|_| id.version))?
+                        && gate.connected()?
+                        && node.bgp_ready(id, true, &*gate).is_ok();
+                }
+                return Ok(Reply::BgpView(
+                    peer,
+                    destination,
+                    node.log
+                        .routes
+                        .as_ref()
+                        .and_then(|r| r.bgp.clone())
+                        .map(Box::new),
+                    id.version,
+                    Some((d.role, permitted)),
+                ));
+            }
             if let Request::OspfShow {
                 family,
                 destination,
@@ -259,7 +315,7 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
                 Request::EditConfig => node.edit_routes(true, false, false),
                 Request::EditAll => node.edit_routes(true, true, false),
                 Request::EditProtocols => node.edit_routes(true, true, true),
-                Request::BgpShow { .. } => Err(err("no managed HA BGP neighbor")),
+                Request::BgpShow { .. } => unreachable!(),
                 Request::CommitRoutes {
                     draft,
                     seconds,

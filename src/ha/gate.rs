@@ -1,4 +1,5 @@
 //! 隔离实验中的双栈转发门禁。仲裁器控制业务端口对端，节点控制本地 nftables 许可。
+mod bgp;
 mod fence;
 pub(super) use fence::{Fencer, TopologyId};
 use serde_json::Value;
@@ -175,7 +176,27 @@ impl ForwardGate {
     fn validate(&self) -> Result<Vec<Value>> {
         let rows = self.rules()?;
         let chains: Vec<_> = rows.iter().filter_map(|r| r.get("chain")).collect();
-        if chains.len() != 2
+        let bgp = chains.iter().any(|c| c["name"] == "bgpauth");
+        if bgp {
+            for (name, hook) in [("bgpin", "input"), ("bgpout", "output")] {
+                if !chains.iter().any(|c| {
+                    c["name"] == name
+                        && c["type"] == "filter"
+                        && c["hook"] == hook
+                        && c["prio"] == -300
+                        && c["policy"] == "accept"
+                }) {
+                    return Err(Error::other("invalid BGP filter hook"));
+                }
+            }
+            if !chains
+                .iter()
+                .any(|c| c["name"] == "bgpauth" && c.get("hook").is_none())
+            {
+                return Err(Error::other("invalid BGP permission chain"));
+            }
+        }
+        if chains.len() != if bgp { 5 } else { 2 }
             || !chains.iter().any(|c| {
                 c["name"] == "forward"
                     && c["hook"] == "forward"
