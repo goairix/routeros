@@ -768,6 +768,7 @@ fn address_duplicate_ipv6_never_becomes_pending() {
     ip(&["link", "set", "dad0", "up"]);
     let cfg = json!({"interface_addresses":{"format":1,"nodes":{"local":[{"dev":"dad0","cidr":"2001:db8:d::1/64"}]},"virtual":[]}});
     let result = lab.commit_cmd(cfg, "10s").output().unwrap();
+    let observed = ip(&["addr", "show", "dev", "dad0"]);
     ip(&["netns", "del", &ns]);
     assert!(!result.status.success());
     assert!(
@@ -775,7 +776,7 @@ fn address_duplicate_ipv6_never_becomes_pending() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert!(!ip(&["addr", "show", "dev", "dad0"]).contains("2001:db8:d::1"));
+    assert!(!observed.contains("2001:db8:d::1"));
     assert!(lab.cli(&["status"])["pending_id"].is_null());
 }
 
@@ -880,4 +881,28 @@ fn address_clear_multiple_primaries_and_secondary() {
     );
     lab.cli(&["confirm", "2"]);
     assert!(ip(&["-4", "-o", "addr", "show", "dev", "extra0"]).is_empty());
+}
+
+#[test]
+#[ignore = "requires private Linux network namespaces"]
+fn address_confirm_verifies_connected_route() {
+    if !isolated("address_confirm_verifies_connected_route") {
+        return;
+    }
+    let lab = Lab::new();
+    good(
+        lab.commit_cmd(address_config(&["198.18.0.5/24"], vec![]), "15s")
+            .output()
+            .unwrap(),
+    );
+    ip(&["route", "del", "198.18.0.0/24", "dev", "wan0"]);
+    assert!(
+        !lab.cmd()
+            .args(["confirm", "1"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(lab.cli(&["status"])["confirmed_version"], 0);
 }

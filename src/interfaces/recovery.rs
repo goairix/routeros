@@ -28,6 +28,7 @@ pub struct Records {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// 与配置版本绑定的完整目标及有序变更，是进程重启后的补偿依据。
 pub struct Journal {
     pub version: u64,
     pub desired: Vec<Installed>,
@@ -35,6 +36,7 @@ pub struct Journal {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// 单个接口地址操作，conflict 保留无法安全继续时的原因。
 pub struct Change {
     pub item: Installed,
     pub add: bool,
@@ -44,10 +46,15 @@ pub struct Change {
 /// Writing / Undoing 表示已落盘意图但尚无内核写入回执。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Step {
+    /// 仅准备完成，尚未尝试写入。
     Planned,
+    /// 已发布写入意图。
     Writing,
+    /// 内核已应答，地址可用性另外回读。
     Applied,
+    /// 已发布反向写入意图。
     Undoing,
+    /// 已完成反向写入或核实现场已经恢复。
     Restored,
 }
 
@@ -164,7 +171,8 @@ fn network(p: Prefix) -> IpAddr {
 fn in_prefix(ip: IpAddr, p: Prefix) -> bool {
     ip.is_ipv4() == p.ip.is_ipv4() && network(Prefix { ip, len: p.len }) == network(p)
 }
-fn prefix_route(a: &Address) -> Result<()> {
+/// 安装前保护已有本地路由，安装后回读主机路由与直连前缀。
+fn check_kernel_routes(a: &Address, installed: bool) -> Result<()> {
     let p = a.cidr;
     let family = if p.ip.is_ipv4() { "-4" } else { "-6" };
     let local = rows(&[
@@ -177,7 +185,10 @@ fn prefix_route(a: &Address) -> Result<()> {
         "exact",
         &p.ip.to_string(),
     ])?;
-    if !local.is_empty() {
+    let host = local
+        .iter()
+        .any(|r| r["type"] == "local" && r["protocol"] == "kernel" && r["dev"] == a.dev);
+    if installed && !host || !installed && !local.is_empty() {
         return Err(Error::other(format!(
             "local host route conflict for {}: {}",
             p.ip,
@@ -188,21 +199,34 @@ fn prefix_route(a: &Address) -> Result<()> {
         return Ok(());
     }
     let dst = format!("{}/{}", network(p), p.len);
+    let mut found = false;
     for r in rows(&[
         "-j",
-        if p.ip.is_ipv4() { "-4" } else { "-6" },
+        family,
         "route",
         "show",
         "table",
-        "main",
+        if p.ip.is_loopback() && p.ip.is_ipv4() {
+            "local"
+        } else {
+            "main"
+        },
         "exact",
         &dst,
     ])? {
-        if r["protocol"] != "kernel" || r["dev"] != a.dev || r.get("gateway").is_some() {
+        if r["protocol"] == "kernel" && r["dev"] == a.dev && r.get("gateway").is_none() {
+            found = true;
+        } else if !installed {
             return Err(Error::other(format!(
                 "connected prefix conflict {dst}: {r}"
             )));
         }
+    }
+    if installed && !found {
+        return Err(Error::other(format!(
+            "connected route missing for {} on {}",
+            a.cidr, a.dev
+        )));
     }
     Ok(())
 }
@@ -390,7 +414,7 @@ impl Records {
                         a.cidr, a.dev
                     )));
                 }
-                prefix_route(a)?;
+                check_kernel_routes(a, false)?;
                 changes.push(Change {
                     item: item.clone(),
                     add: true,
@@ -498,7 +522,7 @@ impl Journal {
                 }
                 expect(&c.item, !add, false)?;
                 if add {
-                    prefix_route(&c.item.address)?
+                    check_kernel_routes(&c.item.address, false)?
                 } else {
                     safe_removal(&super::show(None)?, &c.item, &[], &BTreeSet::new())?
                 }
@@ -572,7 +596,7 @@ fn wait_ready(i: &Installed, permit: &mut impl FnMut() -> Result<()>) -> Result<
             return Err(Error::other(format!("IPv6 DAD failed: {}", i.address.cidr)));
         }
         if row["tentative"] != true {
-            return Ok(());
+            return check_kernel_routes(&i.address, true);
         }
         permit()?;
         if start.elapsed() >= Duration::from_secs(5) {
@@ -581,9 +605,11 @@ fn wait_ready(i: &Installed, permit: &mut impl FnMut() -> Result<()>) -> Result<
         thread::sleep(Duration::from_millis(40));
     }
 }
+/// 发布或确认版本前，从内核重新核对所有地址和直连路径。
 pub fn verify(items: &[Installed]) -> Result<()> {
     for i in items {
-        expect(i, true, true)?
+        expect(i, true, true)?;
+        check_kernel_routes(&i.address, true)?
     }
     Ok(())
 }
