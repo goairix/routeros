@@ -5,13 +5,21 @@ use std::process::Command;
 #[test]
 #[ignore = "requires isolated Linux networking and FRRouting 8.4.4"]
 fn ospf_transaction() {
+    run("transaction");
+}
+#[test]
+#[ignore = "requires isolated Linux networking and FRRouting 8.4.4"]
+fn ospf_forwarding() {
+    run("forwarding");
+}
+fn run(case: &str) {
     let status = Command::new("unshare")
         .args([
             "--net",
             "python3",
             "-B",
             "tests/ospf/lab.py",
-            "transaction",
+            case,
             env!("CARGO_BIN_EXE_routeros"),
         ])
         .status()

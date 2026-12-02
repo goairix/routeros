@@ -172,6 +172,165 @@ def transaction(root, stack):
     assert "router-id 192.0.2.77" in r.running("ospfd")
 
 
+def forwarding(root, stack):
+    """两个业务端只有本侧网关；从两个方向独立检查邻居、内核前缀和数据包。"""
+    a, b = (Router(root, name, stack) for name in ("a", "b"))
+
+    def pair(left, ldev, right, rdev):
+        run(
+            "ip", "link", "add", "leftport", "type", "veth", "peer", "name", "rightport"
+        )
+        for dev, ns, name in [("leftport", left, ldev), ("rightport", right, rdev)]:
+            run("ip", "link", "set", dev, "netns", ns)
+            run("ip", "-n", ns, "link", "set", dev, "name", name)
+            run("ip", "-n", ns, "link", "set", name, "up")
+
+    pair(a.ns, "transit0", b.ns, "transit0")
+    clients = []
+    for n, r in enumerate((a, b), 1):
+        ns = r.ns + "c"
+        clients.append(ns)
+        run("ip", "netns", "add", ns)
+        stack.callback(run, "ip", "netns", "del", ns)
+        pair(r.ns, "lan0", ns, "lan0")
+        # 独立挂载的 proc 让转发开关只作用于本轮路由器的网络命名空间。
+        run(
+            "ip",
+            "netns",
+            "exec",
+            r.ns,
+            "sh",
+            "-ec",
+            "mount -t proc proc /proc; echo 1 > /proc/sys/net/ipv4/ip_forward; "
+            "echo 1 > /proc/sys/net/ipv6/conf/all/forwarding",
+        )
+        for family, transit, router, client, mask in [
+            ("-4", f"10.200.0.{n}", "10.201.%d.1" % n, "10.201.%d.2" % n, 24),
+            ("-6", f"fd42:200::{n}", f"fd42:201:{n}::1", f"fd42:201:{n}::2", 64),
+        ]:
+            r.ip(family, "addr", "add", f"{transit}/{mask}", "dev", "transit0")
+            r.ip(family, "addr", "add", f"{router}/{mask}", "dev", "lan0")
+            run(
+                "ip", "-n", ns, family, "addr", "add", f"{client}/{mask}", "dev", "lan0"
+            )
+            run(
+                "ip",
+                "-n",
+                ns,
+                family,
+                "route",
+                "add",
+                "default",
+                "via",
+                router,
+                "dev",
+                "lan0",
+            )
+        r.start()
+        r.ip("route", "add", "blackhole", "198.18.71.0/24", "metric", "71")
+    for n, r in enumerate((a, b), 1):
+        # 等待链路本地地址完成 DAD，避免把尚未就绪的接口作为有效输入。
+        def link_ready():
+            rows = json.loads(
+                r.ip("-j", "-6", "addr", "show", "dev", "transit0").stdout
+            )[0]["addr_info"]
+            return any(
+                x.get("scope") == "link" and not x.get("tentative") for x in rows
+            )
+
+        wait(link_ready)
+        v = json.loads(
+            r.commit(
+                config(f"192.0.2.{n}", [("transit0", False), ("lan0", True)]), 30
+            ).stdout
+        )["pending_id"]
+        r.cli("confirm", str(v))
+
+    def dest(n, proto):
+        return f"10.201.{3-n}.2" if proto == "ospf" else f"fd42:201:{3-n}::2"
+
+    def prefix(n, proto):
+        return f"10.201.{3-n}.0/24" if proto == "ospf" else f"fd42:201:{3-n}::/64"
+
+    def learned(n, r, proto):
+        p = prefix(n, proto)
+        family = "-4" if proto == "ospf" else "-6"
+        return any(
+            row.get("protocol") == "ospf"
+            for row in json.loads(
+                r.ip(family, "-j", "route", "show", "exact", p).stdout
+            )
+        )
+
+    def converged():
+        return all(
+            learned(n, r, p)
+            for n, r in enumerate((a, b), 1)
+            for p in ("ospf", "ospfv3")
+        )
+
+    try:
+        wait(converged, 95)
+    except TimeoutError:
+        for r in (a, b):
+            for family, name in [("-4", "ospfd"), ("-6", "ospf6d")]:
+                print(
+                    r.ip(family, "route").stdout,
+                    r.running(name),
+                    r.vty(
+                        name,
+                        "show ip ospf neighbor"
+                        if name == "ospfd"
+                        else "show ipv6 ospf6 neighbor",
+                    ).stdout,
+                    flush=True,
+                )
+        raise
+    for n, r in enumerate((a, b), 1):
+        for proto in ("ospf", "ospfv3"):
+            target = dest(n, proto)
+            view = json.loads(r.cli("protocols", "show", proto, target).stdout)
+            neighbors = json.dumps(view["neighbor"]).lower()
+            assert "full" in neighbors and "lan0" not in neighbors, view
+            assert prefix(n, proto) in json.dumps(view["route"]), view["route"]
+            assert view["kernel"][0]["dev"] == "transit0"
+            run(
+                "ip",
+                "netns",
+                "exec",
+                clients[n - 1],
+                "ping",
+                "-c",
+                "2",
+                "-W",
+                "1",
+                target,
+            )
+    # 临时撤下 B 的 IPv6 被动接口；IPv4、原有静态黑洞和已建邻接应保持。
+    change = config("192.0.2.2", [("transit0", False)])
+    del change["protocols"]["nodes"]["local"]["ospf"]
+    b.commit(change, 15)
+    wait(lambda: not learned(1, a, "ospfv3"))
+    assert learned(1, a, "ospf")
+    wait(lambda: learned(1, a, "ospfv3"), 35)
+    run(
+        "ip",
+        "netns",
+        "exec",
+        clients[0],
+        "ping",
+        "-6",
+        "-c",
+        "1",
+        "-W",
+        "2",
+        dest(1, "ospfv3"),
+    )
+    assert json.loads(b.cli("status").stdout)["pending_id"] is None
+    for r in [a, b]:
+        assert "blackhole" in r.ip("route", "show", "exact", "198.18.71.0/24").stdout
+
+
 if __name__ == "__main__":
     with contextlib.ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ros-")))
