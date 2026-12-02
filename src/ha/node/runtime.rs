@@ -164,6 +164,7 @@ fn listen_peer(endpoint: Endpoint, arb: PathBuf, namespace: String, replica: Sha
                             .routes
                             .as_ref()
                             .ok_or_else(|| err("missing local ownership journal"))?;
+                        wan::preflight(r, &candidate_image, &endpoint.node)?;
                         protocols::preflight(r, &baseline, &candidate_image, &endpoint.node)?;
                         routes::verify_addresses(
                             r,
@@ -312,10 +313,12 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
             }
             match r {
                 Request::Status => node.status(None),
-                Request::EditRoutes => node.edit_routes(false, false, false),
-                Request::EditConfig => node.edit_routes(true, false, false),
-                Request::EditAll => node.edit_routes(true, true, false),
-                Request::EditWan | Request::EditProtocols => node.edit_routes(true, true, true),
+                Request::EditRoutes => node.edit_routes(false, false, false, false),
+                Request::EditConfig => node.edit_routes(true, false, false, false),
+                Request::EditAll => node.edit_routes(true, true, false, false),
+                Request::WanShow => Ok(node.wan_runtime.view()),
+                Request::EditWan => node.edit_routes(true, true, true, true),
+                Request::EditProtocols => node.edit_routes(true, true, true, false),
                 Request::BgpShow { .. } => unreachable!(),
                 Request::CommitRoutes {
                     draft,

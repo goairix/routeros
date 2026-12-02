@@ -25,6 +25,12 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::io::{Error, Result};
 
+/// 格式 5 的显式 WAN 管理权，policy 为空表示撤销。历史原始 JSON 不授予所有权。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WanIntent {
+    pub policy: Option<crate::wan::WanConfig>,
+}
 /// 复制双方对同一份原始字节计算摘要。config 中的 routes 字段本身不代表管理权。
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +39,8 @@ pub struct ConfigImage {
     pub config: Config,
     /// 经核实的受管集合，按规范前缀和 metric 排序。
     pub managed: Vec<Route>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wan: Option<WanIntent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addresses: Option<crate::interfaces::address::Intent>,
     /// 经过校验的逐节点协议目标；FRR 绑定和写入回执只能由各节点自行建立。
@@ -67,9 +75,19 @@ impl ConfigImage {
     fn encode_protocols(
         config: &Config,
         managed: &[Route],
+        addresses: Option<crate::interfaces::address::Intent>,
+        protocols: Option<Nodes>,
+        bgp: Option<crate::protocols::bgp::Nodes>,
+    ) -> Result<Vec<u8>> {
+        Self::encode_wan(config, managed, addresses, protocols, bgp, None)
+    }
+    fn encode_wan(
+        config: &Config,
+        managed: &[Route],
         mut addresses: Option<crate::interfaces::address::Intent>,
         protocols: Option<Nodes>,
         bgp: Option<crate::protocols::bgp::Nodes>,
+        wan: Option<WanIntent>,
     ) -> Result<Vec<u8>> {
         if let Some(a) = &mut addresses {
             a.canonicalize();
@@ -78,7 +96,10 @@ impl ConfigImage {
         normalize_routes(&mut managed)?;
         managed.sort_by(|a, b| a.key().cmp(&b.key()));
         Ok(serde_json::to_vec(&Self {
-            format: if bgp.is_some() {
+            wan: wan.clone(),
+            format: if wan.is_some() {
+                5
+            } else if bgp.is_some() {
                 4
             } else if protocols.is_some() {
                 3
@@ -145,7 +166,26 @@ impl ConfigImage {
     fn local_bgp(&self, node: &str) -> Option<&crate::protocols::bgp::Instance> {
         self.bgp.as_ref()?.get(node)
     }
+    fn resolve_wan(
+        &self,
+        config: &Config,
+        explicit: bool,
+        members: &[&str],
+    ) -> Result<Option<WanIntent>> {
+        use crate::wan::Edit;
+        if !explicit {
+            return Ok(self.wan.clone());
+        }
+        Ok(match crate::wan::edit(config, members)? {
+            Edit::Inherit => self.wan.clone(),
+            Edit::Clear => Some(WanIntent { policy: None }),
+            Edit::Replace(p) => Some(WanIntent { policy: Some(p) }),
+        })
+    }
     fn validate_members(&self, node: &str, peer: &str) -> Result<()> {
+        if let Some(p) = self.wan.as_ref().and_then(|w| w.policy.as_ref()) {
+            p.validate(&[node, peer])?;
+        }
         if let Some(nodes) = &self.bgp {
             let mut ids = std::collections::BTreeSet::new();
             for (n, i) in nodes {
@@ -188,7 +228,9 @@ impl ConfigImage {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let image: Self = serde_json::from_slice(bytes)?;
         if image.format
-            != if image.bgp.is_some() {
+            != if image.wan.is_some() {
+                5
+            } else if image.bgp.is_some() {
                 4
             } else if image.protocols.is_some() {
                 3
@@ -265,6 +307,23 @@ mod tests {
         assert_eq!(
             old,
             ConfigImage::encode_protocols(&config, &[], None, None, None).unwrap()
+        );
+    }
+    #[test]
+    fn wan_ha_clear_preserves_legacy_image_bytes() {
+        let config = serde_json::from_value(serde_json::json!({"wan":{"format":1}})).unwrap();
+        let legacy = ConfigImage::encode(&config, &[]).unwrap();
+        assert_eq!(ConfigImage::decode(&legacy).unwrap().format, 1);
+        let base = ConfigImage::decode(&legacy).unwrap();
+        let target = base.resolve_wan(&config, true, &["a", "b"]).unwrap();
+        let bytes = ConfigImage::encode_wan(&config, &[], None, None, None, target).unwrap();
+        let new = ConfigImage::decode(&bytes).unwrap();
+        assert_eq!(new.format, 5);
+        assert!(new.wan.unwrap().policy.is_none());
+        assert!(
+            base.resolve_wan(&config, false, &["a", "b"])
+                .unwrap()
+                .is_none()
         );
     }
     #[test]

@@ -26,6 +26,7 @@ mod bgp;
 mod protocols;
 mod routes;
 mod runtime;
+mod wan;
 pub(crate) use runtime::serve;
 #[cfg(test)]
 mod tests;
@@ -179,6 +180,7 @@ enum Proposal {
 }
 
 struct Node<P> {
+    wan_runtime: crate::wan::runtime::Runtime,
     name: String,
     io: P,
     replica: Shared,
@@ -194,6 +196,7 @@ struct Node<P> {
 impl<P: Peers> Node<P> {
     fn new(name: String, io: P, replica: Shared, log: Journal) -> Self {
         Self {
+            wan_runtime: Default::default(),
             name,
             io,
             replica,
@@ -294,6 +297,7 @@ impl<P: Peers> Node<P> {
         if let Some(r) = &self.log.routes {
             let replica = lock(&self.replica)?;
             let image = ConfigImage::decode(replica.image(id)?)?;
+            wan::verify(r, &image)?;
             protocols::verify(r, id.version, &image.local_protocols(&self.name))?;
             routes::verify(r, id.version, &image.managed)?;
             let primary = self
@@ -328,10 +332,11 @@ impl<P: Peers> Node<P> {
         if self.log.applied == Some(id)
             && self.log.applying.is_none()
             && self.log.routes.as_ref().is_none_or(|r| {
-                (pending
-                    || r.journal.is_none()
-                        && r.ospf.as_ref().is_none_or(|p| p.journal.is_none())
-                        && r.addresses.as_ref().is_none_or(|a| a.journal.is_none()))
+                wan::matches(r, &image, pending, id.version)
+                    && (pending
+                        || r.journal.is_none()
+                            && r.ospf.as_ref().is_none_or(|p| p.journal.is_none())
+                            && r.addresses.as_ref().is_none_or(|a| a.journal.is_none()))
                     && protocols::verify(r, id.version, &local_protocols).is_ok()
                     && routes::verify_addresses(r, id.version, &local_addresses).is_ok()
                     && routes::verify(r, id.version, &image.managed).is_ok()
@@ -437,6 +442,7 @@ impl<P: Peers> Node<P> {
         {
             return Err(err("missing local route ownership journal"));
         }
+        self.apply_wan(&image, id, pending)?;
         // 全量回读失败时保留 applying，不能把部分结果写入历史成功记录。
         self.readback(id)?;
         if image.local_bgp(&self.name).is_some()
@@ -585,7 +591,8 @@ impl<P: Peers> Node<P> {
         Ok(())
     }
     fn tick(&mut self) -> Result<()> {
-        self.recover(true)
+        self.recover(true)?;
+        self.monitor_wan()
     }
     /// 只有运行中的定时器可用本进程连续观察到的期限执行离线补偿。显式恢复须有当前决定。
     fn recover(&mut self, allow_offline: bool) -> Result<()> {
@@ -820,12 +827,20 @@ impl<P: Peers> Node<P> {
         }
         Ok(self.request_view(id, record, "recorded"))
     }
-    fn edit_routes(&mut self, addresses: bool, protocols: bool, bgp: bool) -> Result<Value> {
+    fn edit_routes(
+        &mut self,
+        addresses: bool,
+        protocols: bool,
+        bgp: bool,
+        wan: bool,
+    ) -> Result<Value> {
         let d = self.sample()?;
         self.owner(&d)?;
         let image = ConfigImage::decode(lock(&self.replica)?.image(d.confirmed)?)?;
         Ok(serde_json::to_value(RouteDraft {
-            wan: None,
+            wan: wan.then(
+                || json!({"format":1,"policy":image.wan.as_ref().and_then(|w|w.policy.as_ref())}),
+            ),
             base: EditBase {
                 version: d.confirmed.version,
                 role: Some(d.role),
@@ -881,6 +896,7 @@ impl<P: Peers> Node<P> {
                         err("original edit baseline unavailable; query request status")
                     })?;
                     let baseline = ConfigImage::decode(base)?;
+                    let explicit_wan = draft.wan.is_some();
                     let explicit = draft.protocols.is_some();
                     let addr = draft.addresses.clone().or(baseline.addresses.clone());
                     let (config, managed) =
@@ -892,8 +908,13 @@ impl<P: Peers> Node<P> {
                     )?;
                     let bgp =
                         baseline.resolve_bgp(&config, explicit, &[&self.name, replica.peer()])?;
-                    if digest(&ConfigImage::encode_protocols(
-                        &config, &managed, addr, protocols, bgp,
+                    let wan = baseline.resolve_wan(
+                        &config,
+                        explicit_wan,
+                        &[&self.name, replica.peer()],
+                    )?;
+                    if digest(&ConfigImage::encode_wan(
+                        &config, &managed, addr, protocols, bgp, wan,
                     )?) != r.ticket.candidate.digest
                     {
                         return Err(err("request parameters differ"));
@@ -928,9 +949,12 @@ impl<P: Peers> Node<P> {
         }
         let base = lock(&self.replica)?.image(d.confirmed)?.to_vec();
         let baseline = ConfigImage::decode(&base)?;
+        let explicit_wan = match &proposal {
+            Proposal::Routes(d) => d.wan.is_some(),
+            Proposal::File(c) => c.contains_key("wan"),
+        };
         let (config, addresses, want, explicit) = match proposal {
             Proposal::File(config) => {
-                crate::wan::guard(&config, &[&self.name, lock(&self.replica)?.peer()])?;
                 let explicit = config.contains_key("protocols");
                 let addr = if config.contains_key(crate::interfaces::address::KEY) {
                     Some(crate::interfaces::address::Intent::parse(&config)?)
@@ -964,7 +988,12 @@ impl<P: Peers> Node<P> {
             explicit,
             &[&self.name, lock(&self.replica)?.peer()],
         )?;
-        let bytes = ConfigImage::encode_protocols(&config, &want, addresses, protocols, bgp)?;
+        let wan = baseline.resolve_wan(
+            &config,
+            explicit_wan,
+            &[&self.name, lock(&self.replica)?.peer()],
+        )?;
+        let bytes = ConfigImage::encode_wan(&config, &want, addresses, protocols, bgp, wan)?;
         let candidate = ConfigImage::decode(&bytes)?;
         if self.log.routes.is_none() && candidate.bgp.is_some() {
             return Err(err("HA eBGP requires node ownership receipts"));
@@ -975,6 +1004,7 @@ impl<P: Peers> Node<P> {
                 d.confirmed.version,
                 &baseline.local_addresses(&self.name, true),
             )?;
+            wan::preflight(r, &candidate, &self.name)?;
             protocols::preflight(r, &baseline, &candidate, &self.name)?;
             routes::preflight_addresses(r, &candidate.local_addresses(&self.name, true), &want)?;
         }

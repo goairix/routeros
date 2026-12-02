@@ -1,6 +1,7 @@
 //! 隔离实验中的双栈转发门禁。仲裁器控制业务端口对端，节点控制本地 nftables 许可。
 mod bgp;
 mod fence;
+mod wan;
 pub(super) use fence::{Fencer, TopologyId};
 use serde_json::Value;
 use std::{
@@ -155,6 +156,7 @@ impl ForwardGate {
         let rows = v["nftables"]
             .as_array()
             .ok_or_else(|| Error::other("invalid nft ruleset"))?;
+        let rows = wan::separate(rows)?;
         // 实验采用专用空命名空间；其他表和 flowtable 不属于此门禁的可验证转发路径。
         if rows.iter().any(|r| {
             r.get("metainfo").is_none()
@@ -171,7 +173,7 @@ impl ForwardGate {
         }) {
             return Err(Error::other("unexpected nftables object in lab namespace"));
         }
-        Ok(rows.clone())
+        Ok(rows)
     }
     fn validate(&self) -> Result<Vec<Value>> {
         let rows = self.rules()?;

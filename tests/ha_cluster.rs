@@ -15,6 +15,7 @@ macro_rules! cluster_cases {
 }
 
 cluster_cases!(
+    wan_gate,
     ebgp_takeover,
     ebgp_session_fence,
     ospf_takeover_and_rollback,

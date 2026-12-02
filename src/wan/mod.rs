@@ -185,14 +185,6 @@ pub fn edit(config: &Config, members: &[&str]) -> Result<Edit> {
     }
 }
 
-/// 内核事务尚未启用时，显式编辑在分配版本和暂存配置前失败。
-pub(crate) fn guard(config: &Config, members: &[&str]) -> Result<()> {
-    if edit(config, members)? != Edit::Inherit {
-        return Err(invalid("dataplane is not enabled"));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -276,10 +276,15 @@ impl Replica {
             let candidate = ConfigImage::decode(candidate)?;
             candidate.validate_members(&self.state.node, &self.state.peer)?;
             let base = ConfigImage::decode(baseline)?;
-            if candidate.config.get("wan").map(|v| v.get())
-                != base.config.get("wan").map(|v| v.get())
+            if base.wan != candidate.wan
+                && (!candidate.config.contains_key("wan")
+                    || base.resolve_wan(
+                        &candidate.config,
+                        true,
+                        &[&self.state.node, &self.state.peer],
+                    )? != candidate.wan)
             {
-                crate::wan::guard(&candidate.config, &[&self.state.node, &self.state.peer])?;
+                return Err(Error::other("WAN image differs from submitted intent"));
             }
             // 原始正文可能带有历史字段，只有改变受管集合时才接受可由显式补丁推导的授权。
             if base.protocols != candidate.protocols

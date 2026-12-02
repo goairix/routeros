@@ -844,7 +844,13 @@ def standby_bootstrap_preserves_identical_external_route(lab):
 if __name__ == "__main__":
     with contextlib.ExitStack() as cleanup:
         conflict = CASE == "standby_bootstrap_preserves_identical_external_route"
-        if CASE in ("ebgp_takeover","ebgp_session_fence"):
+        if CASE == "wan_gate":
+            from wan_lab import setup, wan_gate
+            def prepare(lab):
+                seed(lab)
+                setup(lab)
+            lab=Routers(cleanup,prepare)
+        elif CASE in ("ebgp_takeover","ebgp_session_fence"):
             from ebgp_lab import BgpRouters,ebgp_takeover,ebgp_session_fence
             lab=BgpRouters(cleanup,seed)
         elif CASE == "ospf_takeover_and_rollback":
@@ -852,5 +858,6 @@ if __name__ == "__main__":
             lab = OspfRouters(cleanup, seed)
         else:
             lab = Routers(cleanup, seed_standby_conflict if conflict else seed)
-        topology(lab, managed=conflict)
+        if CASE != "wan_gate":
+            topology(lab, managed=conflict)
         globals()[CASE](lab)

@@ -225,6 +225,18 @@ impl History {
                 "withdraw standalone OSPF before bootstrap, then configure cluster node IDs",
             ));
         }
+        if state
+            .routes
+            .as_ref()
+            .and_then(|r| r.wan.as_ref())
+            .is_some_and(|w| {
+                w.target().is_some() || w.writing.is_some() || w.installed.node.is_some()
+            })
+        {
+            return Err(Error::other(
+                "withdraw and drain standalone WAN before HA bootstrap",
+            ));
+        }
         if state.routes.as_ref().is_some_and(|r| r.bgp.is_some()) {
             return Err(Error::other("withdraw standalone BGP before HA bootstrap"));
         }
