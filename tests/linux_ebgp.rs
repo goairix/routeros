@@ -43,3 +43,30 @@ fn ebgp_policy() {
     .unwrap();
     assert!(child.wait().unwrap().success());
 }
+
+fn service_case(case: &str) {
+    assert!(
+        Command::new("unshare")
+            .args([
+                "--net",
+                "python3",
+                "-B",
+                "tests/bgp/lab.py",
+                case,
+                env!("CARGO_BIN_EXE_routeros")
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+#[test]
+#[ignore = "requires Linux namespaces and FRR 8.4.4"]
+fn ebgp_transaction() {
+    service_case("transaction");
+}
+#[test]
+#[ignore = "requires Linux namespaces and FRR 8.4.4"]
+fn ebgp_forwarding() {
+    service_case("forwarding");
+}

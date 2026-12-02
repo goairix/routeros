@@ -225,6 +225,9 @@ impl History {
                 "withdraw standalone OSPF before bootstrap, then configure cluster node IDs",
             ));
         }
+        if state.routes.as_ref().is_some_and(|r| r.bgp.is_some()) {
+            return Err(Error::other("withdraw standalone BGP before HA bootstrap"));
+        }
         let managed = verified_routes(node, &state)?;
         let addresses = state
             .routes

@@ -198,6 +198,7 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
         let records = match setup.seed_routes {
             Some(r) => r,
             None => Records {
+                bgp: None,
                 ospf: None,
                 addresses: None,
                 format: 1,

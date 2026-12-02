@@ -47,3 +47,19 @@ pub(crate) fn guard_bgp(config: &Config) -> Result<()> {
     }
     Ok(())
 }
+
+impl Patch {
+    /// 将混合文件交给既有 OSPF 模型前取出 BGP 条目；无 BGP 的旧信封保持原有语义。
+    pub(crate) fn ospf_config(mut self) -> Result<Option<Config>> {
+        let mixed = self.has_bgp();
+        for p in self.nodes.values_mut() {
+            p.remove("bgp");
+        }
+        if mixed && self.nodes.values().all(|p| p.is_empty()) {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::from_value(
+            serde_json::json!({"protocols":{"format":1,"nodes":self.nodes}}),
+        )?))
+    }
+}

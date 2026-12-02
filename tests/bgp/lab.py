@@ -7,6 +7,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ospf"))
+import lab as standalone_lab
 from lab import Router, run, wait  # noqa: E402
 
 
@@ -71,7 +72,7 @@ def learned(r, prefix, peer):
     return any(p.get("peer", {}).get("peerId") == peer for p in result.get("paths", []))
 
 
-def policy(root, stack):
+def exercise(root, stack, product):
     c, a, b = setup(root, stack)
     prefixes = ["198.51.100.0/24", "2001:db8:81::/48"]
     for prefix, via in zip(prefixes, ("192.0.2.2", "fd81:ca::2")):
@@ -94,9 +95,15 @@ def policy(root, stack):
                 )
             )
     # 此阶段仅验证生成的 FRR 策略；真实产品 CLI 提交在事务用例单独验证。
-    commands = json.load(sys.stdin)
-    assert commands["instance"] == case
-    bgp(c, *commands["commands"])
+    if product:
+        c.serve()
+        config = {"protocols": {"format": 1, "nodes": {"local": {"bgp": case}}}}
+        version = json.loads(c.commit(config, 30).stdout)["pending_id"]
+        c.cli("confirm", str(version))
+    else:
+        commands = json.load(sys.stdin)
+        assert commands["instance"] == case
+        bgp(c, *commands["commands"])
     for p, peer in zip(prefixes, hosts(1, 1)):
         wait(lambda: learned(a, p, peer), 40)
     for p, peer in zip(prefixes, hosts(2, 2)):
@@ -123,7 +130,48 @@ def policy(root, stack):
         assert not learned(a, p, peer), ("exported carrier-facing static", p)
 
 
+def policy(root, stack):
+    exercise(root, stack, False)
+
+
+def forwarding(root, stack):
+    exercise(root, stack, True)
+
+
+def transaction(root, stack):
+    c, a, b = setup(root, stack)
+    c.serve()
+    instance = {
+        "local_as": 65010,
+        "router_id": "192.0.2.30",
+        "neighbors": [
+            {
+                "address": "10.81.1.2",
+                "remote_as": 65021,
+                "import": ["0.0.0.0/0"],
+                "export": ["192.0.2.0/24"],
+            }
+        ],
+    }
+    config = {"protocols": {"format": 1, "nodes": {"local": {"bgp": instance}}}}
+    c.commit(config, 3)
+    standalone_lab.stop(c.processes["routeros"])
+    c.serve()
+    wait(lambda: json.loads(c.cli("status").stdout)["pending_id"] is None)
+    assert "router bgp" not in c.running("bgpd")
+    version = json.loads(c.commit(config, 30).stdout)["pending_id"]
+    c.cli("confirm", str(version))
+    standalone_lab.stop(c.processes["bgpd"])
+    c.daemon("bgpd")
+    wait(lambda: "router bgp 65010" in c.running("bgpd"))
+    wait(lambda: learned(a, "192.0.2.0/24", "10.81.1.1"), 30)
+    bgp(c, "router bgp 65010", "bgp router-id 192.0.2.99")
+    assert c.commit(config, check=False).returncode
+    assert "bgp router-id 192.0.2.99" in c.running("bgpd")
+
+
 if __name__ == "__main__":
+    standalone_lab.CLI = sys.argv[2]
     with contextlib.ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         root.chmod(0o755)

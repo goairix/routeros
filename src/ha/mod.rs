@@ -97,6 +97,7 @@ impl ConfigImage {
         if !explicit {
             return Ok(self.protocols.clone());
         }
+        crate::protocols::guard_bgp(config)?;
         Ok(Some(ospf::desired(
             config,
             &self.protocols.clone().unwrap_or_default(),

@@ -74,11 +74,12 @@ impl Instance {
         }
         self.neighbors
             .sort_by(|a, b| (a.address, &a.interface).cmp(&(b.address, &b.interface)));
-        if self.neighbors.windows(2).any(|w| {
-            w[0].address == w[1].address
-                && (w[0].interface == w[1].interface
-                    || !matches!(w[0].address,IpAddr::V6(a) if a.is_unicast_link_local()))
-        }) {
+        // FRR 8.4 默认实例以地址索引邻居，interface 仅指定链路本地地址的出口。
+        if self
+            .neighbors
+            .windows(2)
+            .any(|w| w[0].address == w[1].address)
+        {
             return Err(Error::other("duplicate BGP neighbor"));
         }
         Ok(())
@@ -148,3 +149,4 @@ mod tests {
     }
 }
 pub mod frr;
+pub mod recovery;

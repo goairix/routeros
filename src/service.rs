@@ -319,6 +319,9 @@ fn status(s: &State) -> Value {
         "pending_id":s.pending.as_ref().map(|p|p.version.id),
         "deadline_ms":s.pending.as_ref().map(|p|p.deadline_ms)});
     if let Some(records) = &s.routes {
+        if let Some(b) = &records.bgp {
+            v["bgp_state"] = json!(b.target());
+        }
         if let Some(p) = &records.ospf {
             v["ospf_state"] = json!(p);
         }
@@ -359,6 +362,7 @@ struct Manager {
     writer: Option<UnixListener>,
     route_error: Option<String>,
     ospf_error: Option<String>,
+    bgp_error: Option<String>,
     /// 目录同步失败后，内存不能作为继续写入的依据。
     storage_uncertain: bool,
     store: Store,
@@ -382,6 +386,7 @@ impl Manager {
             writer: None,
             route_error: None,
             ospf_error: None,
+            bgp_error: None,
             storage_uncertain: false,
             state,
             store,
@@ -427,6 +432,7 @@ impl Manager {
         };
         if r.context != context {
             if r.ospf.is_some()
+                || r.bgp.is_some()
                 || !r.context.same_deployment_after_reboot(&context)
                 || r.journal.is_some()
                 || r.addresses.as_ref().is_some_and(|a| !a.owned.is_empty())
@@ -535,6 +541,9 @@ impl Manager {
             self.state.routes.as_mut().unwrap().journal = Some(progress.clone());
             self.store.save(&self.state).map_err(SaveError::into_io)
         })?;
+        let restored_bgp = self.bgp_stage(true, || Ok(()))?;
+        self.bgp_error = restored_bgp.as_ref().err().map(ToString::to_string);
+        let bgp_restored = restored_bgp.is_ok();
         let replay = self.refresh_ospf(false)?;
         let protocols_restored = self.ospf_stage(true, || Ok(()))?.is_ok()
             && !self
@@ -546,7 +555,9 @@ impl Manager {
         if let Err(error) = replay {
             self.ospf_error = Some(error.to_string());
         }
-        let withdrawn = protocols_restored && self.address_stage(true, true, || Ok(()))?.is_ok();
+        let withdrawn = bgp_restored
+            && protocols_restored
+            && self.address_stage(true, true, || Ok(()))?.is_ok();
         let clean = clean && restored && withdrawn;
         self.budget = None;
         if !clean {
@@ -561,6 +572,13 @@ impl Manager {
             self.store.save(&self.state).map_err(SaveError::into_io)?;
         }
         if clean {
+            let records = self.state.routes.as_mut().unwrap();
+            if let Some(b) = &mut records.bgp {
+                b.pending = None;
+                if b.owned.instance.is_none() {
+                    records.bgp = None;
+                }
+            }
             if let Some(p) = self.state.routes.as_mut().unwrap().ospf.as_mut() {
                 p.journal = None;
                 if p.owned.is_empty() {
@@ -594,6 +612,7 @@ impl Manager {
         };
         let mut next = self.state.clone();
         let records = next.routes.get_or_insert_with(|| Records {
+            bgp: None,
             ospf: None,
             addresses: None,
             context: context.clone(),
@@ -714,6 +733,9 @@ impl Manager {
             result = self.ospf_stage(false, permit)?;
         }
         if result.is_ok() {
+            result = self.bgp_stage(false, permit)?;
+        }
+        if result.is_ok() {
             result = self.address_stage(false, false, permit)?;
         }
         let verified = result
@@ -768,14 +790,8 @@ impl Manager {
         let mut explicit_ospf =
             matches!(&req,Request::Commit{config,..} if config.contains_key("protocols"));
         if let Request::Commit { config, .. } = &req
-            && let Err(e) = crate::protocols::guard_bgp(config)
-        {
-            return Ok(Reply::Err(e.to_string()));
-        }
-        if explicit_ospf
-            && let Err(e) = crate::protocols::ospf::recovery::Records::bound(
-                self.state.routes.as_ref().and_then(|r| r.ospf.as_ref()),
-            )
+            && let Some(raw) = config.get("protocols")
+            && let Err(e) = protocols::check_binding(raw, self.state.routes.as_ref())
         {
             return Ok(Reply::Err(e.to_string()));
         }
@@ -848,10 +864,10 @@ impl Manager {
                 // 同一轮 handle 内比较基线并走原提交流程，中间没有其他写入者。
                 explicit_addresses = draft.addresses.is_some();
                 explicit_ospf = draft.protocols.is_some();
-                if explicit_ospf
-                    && let Err(e) = crate::protocols::ospf::recovery::Records::bound(
-                        self.state.routes.as_ref().and_then(|r| r.ospf.as_ref()),
-                    )
+                if let Some(p) = &draft.protocols
+                    && let Err(e) = serde_json::value::to_raw_value(p)
+                        .map_err(Error::other)
+                        .and_then(|raw| protocols::check_binding(&raw, self.state.routes.as_ref()))
                 {
                     return Ok(Reply::Err(e.to_string()));
                 }
@@ -891,6 +907,9 @@ impl Manager {
             }
             Request::Status => {
                 let mut v = status(&self.state);
+                if let Some(e) = &self.bgp_error {
+                    v["bgp_error"] = json!(e);
+                }
                 if let Some(e) = &self.ospf_error {
                     v["ospf_error"] = json!(e);
                 }
@@ -938,14 +957,9 @@ impl Manager {
                     return Ok(Reply::Err(e.to_string()));
                 }
                 let pending = self.state.pending.is_some();
-                if self.state.routes.as_ref().is_some_and(|r| r.ospf.is_some()) {
-                    let checked = self
-                        .refresh_ospf(pending)?
-                        .and_then(|()| protocols::verify(self.state.routes.as_ref().unwrap()));
-                    self.ospf_error = checked.as_ref().err().map(ToString::to_string);
-                    if let Err(e) = checked {
-                        return Ok(Reply::Err(e.to_string()));
-                    }
+                self.refresh_protocols(pending)?;
+                if let Some(e) = self.bgp_error.as_ref().or(self.ospf_error.as_ref()) {
+                    return Ok(Reply::Err(e.clone()));
                 }
                 self.route_error = None;
                 if self.budget.is_none()
@@ -1051,6 +1065,12 @@ impl Manager {
                 && let Some(aj) = a.journal.take()
             {
                 a.owned = aj.desired;
+            }
+            if let Some(b) = r.bgp.as_mut() {
+                b.confirm();
+                if b.owned.instance.is_none() {
+                    r.bgp = None;
+                }
             }
             if let Some(p) = r.ospf.as_mut() {
                 p.confirm();
@@ -1164,7 +1184,7 @@ pub fn serve(dir: &Path) -> Result<()> {
             .state
             .routes
             .as_ref()
-            .is_some_and(|r| r.ospf.is_some())
+            .is_some_and(|r| r.ospf.is_some() || r.bgp.is_some())
             && manager.route_error.is_none();
         if monitoring && Instant::now() >= next_ospf {
             let pending = manager
@@ -1174,11 +1194,7 @@ pub fn serve(dir: &Path) -> Result<()> {
                 .and_then(|r| r.journal.as_ref())
                 .is_some_and(|j| j.phase == Phase::Pending);
             if pending || manager.state.pending.is_none() {
-                manager.ospf_error = manager
-                    .refresh_ospf(pending)?
-                    .and_then(|()| protocols::verify(manager.state.routes.as_ref().unwrap()))
-                    .err()
-                    .map(|e| e.to_string());
+                manager.refresh_protocols(pending)?;
             }
             next_ospf = Instant::now() + Duration::from_secs(1);
         }

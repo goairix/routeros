@@ -49,6 +49,12 @@ impl State {
                 return Err(Error::other("unsupported route snapshot"));
             }
             records.validate()?;
+            if let Some(b) = &records.bgp
+                && b.pending.as_ref().map(|(v, _)| *v)
+                    != self.pending.as_ref().map(|p| p.version.id)
+            {
+                return Err(Error::other("BGP journal differs from pending version"));
+            }
             if let Some(p) = &records.ospf
                 && p.journal.as_ref().map(|j| j.version)
                     != self.pending.as_ref().map(|p| p.version.id)

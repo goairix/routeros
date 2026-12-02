@@ -9,6 +9,8 @@ use std::io::{Error, Result};
 #[serde(deny_unknown_fields)]
 pub struct Records {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bgp: Option<crate::protocols::bgp::recovery::Records>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ospf: Option<crate::protocols::ospf::recovery::Records>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addresses: Option<crate::interfaces::recovery::Records>,
@@ -32,6 +34,9 @@ impl Records {
                 }
             }
             Ok(())
+        }
+        if let Some(p) = &self.bgp {
+            p.validate()?;
         }
         if let Some(p) = &self.ospf {
             p.validate()?;

@@ -47,12 +47,12 @@ pub fn commands(
         let v6 = n.address.is_ipv6();
         let (family, ip) = if v6 { ("ipv6", "ipv6") } else { ("ipv4", "ip") };
         let peer = n.address.to_string();
+        peers.push(format!("neighbor {peer} remote-as {}", n.remote_as));
         if let Some(dev) = &n.interface
             && matches!(n.address,std::net::IpAddr::V6(a) if a.is_unicast_link_local())
         {
             peers.push(format!("neighbor {peer} interface {dev}"));
         }
-        peers.push(format!("neighbor {peer} remote-as {}", n.remote_as));
         let af = families.entry(family).or_default();
         for (dir, prefixes) in [
             ("in", n.import.as_slice()),

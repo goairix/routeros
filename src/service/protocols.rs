@@ -1,10 +1,25 @@
 //! 单机协议事务与共享快照的衔接。协议变更必须在地址就绪后执行，在移除依赖地址之前恢复。
 use super::{Manager, Records, SaveError};
+use crate::protocols::{Patch, bgp};
 use crate::{
     protocols::ospf::{self, Nodes, recovery},
     transaction::Config,
 };
-use std::io::Result;
+use std::io::{Error, Result};
+
+pub(super) fn check_binding(
+    raw: &serde_json::value::RawValue,
+    records: Option<&Records>,
+) -> Result<()> {
+    let patch = Patch::parse(raw)?;
+    if patch.has_bgp() {
+        bgp::recovery::Records::bound(records.and_then(|r| r.bgp.as_ref()))?;
+    }
+    if patch.ospf_config()?.is_some() {
+        recovery::Records::bound(records.and_then(|r| r.ospf.as_ref()))?;
+    }
+    Ok(())
+}
 
 pub(super) fn prepare(
     r: &mut Records,
@@ -13,39 +28,125 @@ pub(super) fn prepare(
     explicit: bool,
     addresses: &[crate::interfaces::address::Address],
 ) -> Result<()> {
-    if !explicit && r.ospf.is_none() {
-        return Ok(());
+    let raw = explicit.then(|| config.get("protocols")).flatten();
+    let input = raw.map(|r| Patch::parse(r)).transpose()?;
+    let explicit_bgp = input.as_ref().is_some_and(Patch::has_bgp);
+    let ospf_config = input.map(Patch::ospf_config).transpose()?.flatten();
+    let mut normalized = serde_json::Map::new();
+    if explicit_bgp || r.bgp.is_some() {
+        let mut b = bgp::recovery::Records::bound(r.bgp.as_ref())?;
+        let baseline = b
+            .owned
+            .instance
+            .clone()
+            .map(|i| bgp::Nodes::from([("local".into(), i)]))
+            .unwrap_or_default();
+        let want = if explicit_bgp {
+            bgp::desired(config, &baseline, &["local"])?
+        } else {
+            baseline
+        }
+        .remove("local");
+        if let Some(i) = &want {
+            normalized.insert("bgp".into(), serde_json::to_value(i)?);
+        }
+        b.prepare(version, bgp::recovery::Target::local(want, true)?)?;
+        r.bgp = Some(b);
     }
-    let mut p = recovery::Records::bound(r.ospf.as_ref())?;
-    let base = Nodes::from([("local".to_string(), p.owned.clone())]);
-    let mut nodes = if explicit {
-        ospf::desired(config, &base, &["local"])?
-    } else {
-        base
-    };
-    let want = nodes.remove("local").unwrap_or_default();
-    let previous = r
-        .addresses
-        .iter()
-        .flat_map(|a| a.owned.iter().map(|i| i.address.clone()))
-        .collect::<Vec<_>>();
-    recovery::ready_after(&want, addresses, &previous)?;
-    p.prepare(version, want.clone())?;
-    let normalized = serde_json::json!({"format":1,"nodes":{"local":want}});
-    config.insert(
-        "protocols".into(),
-        serde_json::value::to_raw_value(&normalized)?,
-    );
-    r.ospf = Some(p);
+    if ospf_config.is_some() || r.ospf.is_some() {
+        let mut p = recovery::Records::bound(r.ospf.as_ref())?;
+        let base = Nodes::from([("local".to_string(), p.owned.clone())]);
+        let mut nodes = if let Some(ospf_config) = ospf_config {
+            ospf::desired(&ospf_config, &base, &["local"])?
+        } else {
+            base
+        };
+        let want = nodes.remove("local").unwrap_or_default();
+        let previous = r
+            .addresses
+            .iter()
+            .flat_map(|a| a.owned.iter().map(|i| i.address.clone()))
+            .collect::<Vec<_>>();
+        recovery::ready_after(&want, addresses, &previous)?;
+        p.prepare(version, want.clone())?;
+        normalized.extend(serde_json::to_value(want)?.as_object().unwrap().clone());
+        r.ospf = Some(p);
+    }
+    if explicit || r.bgp.is_some() || r.ospf.is_some() {
+        config.insert(
+            "protocols".into(),
+            serde_json::value::to_raw_value(
+                &serde_json::json!({"format":1,"nodes":{"local":normalized}}),
+            )?,
+        );
+    }
     Ok(())
 }
 pub(super) fn verify(r: &Records) -> Result<()> {
+    if let Some(b) = &r.bgp {
+        b.verify(b.target())?;
+    }
     if let Some(p) = &r.ospf {
         p.verify()?;
     }
     Ok(())
 }
 impl Manager {
+    /// 定时检查和显式 reconcile 共用同一截止时间，每个协议分别报告恢复结果。
+    pub(super) fn refresh_protocols(&mut self, pending: bool) -> Result<()> {
+        let end = self.state.pending.as_ref().map(|p| p.deadline_ms);
+        let budget = self.budget;
+        self.bgp_error = self
+            .bgp_stage(false, || {
+                if end.is_some_and(|t| super::wall_ms().map_or(true, |now| now >= t))
+                    || budget.is_some_and(|(start, limit)| start.elapsed() >= limit)
+                {
+                    return Err(Error::other("BGP candidate expired"));
+                }
+                Ok(())
+            })?
+            .err()
+            .map(|e| e.to_string());
+        self.ospf_error = self
+            .refresh_ospf(pending)?
+            .and_then(|()| {
+                if let Some(p) = self.state.routes.as_ref().and_then(|r| r.ospf.as_ref()) {
+                    p.verify()?;
+                }
+                Ok(())
+            })
+            .err()
+            .map(|e| e.to_string());
+        Ok(())
+    }
+    /// 将逐项回执与共享版本一起原子保存；无法持久化时整次操作停止。
+    pub(super) fn bgp_stage(
+        &mut self,
+        undo: bool,
+        permit: impl FnMut() -> Result<()>,
+    ) -> Result<Result<()>> {
+        let Some(mut b) = self.state.routes.as_ref().and_then(|r| r.bgp.clone()) else {
+            return Ok(Ok(()));
+        };
+        let want = if undo { &b.owned } else { b.target() }.clone();
+        let mut storage_error = None;
+        let applied = b.converge(
+            &want,
+            |progress| {
+                self.state.routes.as_mut().unwrap().bgp = Some(progress.clone());
+                self.store.save(&self.state).map_err(|e| {
+                    let error = e.into_io();
+                    storage_error = Some(error.to_string());
+                    error
+                })
+            },
+            permit,
+        );
+        if let Some(reason) = storage_error {
+            return Err(Error::other(reason));
+        }
+        Ok(applied)
+    }
     pub(super) fn refresh_ospf(&mut self, pending: bool) -> Result<Result<()>> {
         let Some(mut p) = self.state.routes.as_ref().and_then(|r| r.ospf.clone()) else {
             return Ok(Ok(()));
