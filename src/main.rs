@@ -9,7 +9,7 @@ use std::{
     process::ExitCode,
 };
 
-const USAGE: &str = "routeros --state-dir DIR {serve | shell | ha init --config FILE | ha arbiter | ha promote --node ID | ha rejoin --node ID | status [--request-id ID] | route show | route reconcile | confirm ID [--request-id ID] | commit --file PATH --confirm-within 30s [--request-id ID]}";
+const USAGE: &str = "routeros --state-dir DIR {serve | shell | ha init --config FILE | ha arbiter | ha promote --node ID | ha rejoin --node ID | status [--request-id ID] | interface show [NAME] | route show | route reconcile | confirm ID [--request-id ID] | commit --file PATH --confirm-within 30s [--request-id ID]}";
 
 /// serve 在本进程管理配置；其他子命令读入参数并联系同一状态目录的服务。
 fn run() -> Result<()> {
@@ -65,6 +65,14 @@ fn run() -> Result<()> {
         (Some("shell"), []) => return cli::shell(dir),
         (Some("serve"), []) => return service::serve(dir),
         (Some("status"), []) => Request::Status,
+        (Some("interface"), [action]) if action == "show" => Request::InterfaceShow { name: None },
+        (Some("interface"), [action, name]) if action == "show" => Request::InterfaceShow {
+            name: Some(
+                name.to_str()
+                    .ok_or_else(|| Error::other("invalid interface name"))?
+                    .to_owned(),
+            ),
+        },
         (Some("route"), [action]) if action == "show" => Request::RouteShow,
         (Some("route"), [action]) if action == "reconcile" => Request::Reconcile,
         (Some("confirm"), [id]) => Request::Confirm {

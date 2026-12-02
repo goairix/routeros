@@ -525,3 +525,87 @@ fn interactive_sessions_preserve_unrelated_config_and_rollback() {
     lab.wait(|| ip(&["-4", "route", "show", "exact", v4]).contains("via 192.0.2.1"));
     assert_eq!(lab.cli(&["status"])["confirmed_version"], 2);
 }
+
+/// 直接与独立 iproute2 查询核对接口属性。运营状态与管理员启用标志各自保留。
+#[test]
+#[ignore = "requires iproute2, CAP_NET_ADMIN and private network namespaces"]
+fn interface_inventory_tracks_local_links_and_addresses() {
+    if !isolated("interface_inventory_tracks_local_links_and_addresses") {
+        return;
+    }
+    use std::{io::Write, process::Stdio};
+    let lab = Lab::new();
+    ip(&["link", "add", "unused0", "type", "dummy"]);
+    ip(&[
+        "link", "add", "carrier0", "type", "veth", "peer", "name", "peer0",
+    ]);
+    ip(&["link", "set", "carrier0", "up"]);
+    let before = lab.cli(&["status"]);
+    let list = lab.cli(&["interface", "show"]);
+    let links = list.as_array().unwrap();
+    let unused = links.iter().find(|r| r["ifname"] == "unused0").unwrap();
+    assert_eq!(unused["addr_info"], json!([]));
+    assert!(!unused["flags"].as_array().unwrap().contains(&json!("UP")));
+    let carrier = links.iter().find(|r| r["ifname"] == "carrier0").unwrap();
+    assert!(carrier["flags"].as_array().unwrap().contains(&json!("UP")));
+    assert!(
+        !carrier["flags"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("LOWER_UP"))
+    );
+    let link: Value =
+        serde_json::from_str(&ip(&["-j", "link", "show", "dev", "carrier0"])).unwrap();
+    assert_eq!(carrier["operstate"], link[0]["operstate"]);
+    ip(&["link", "set", "peer0", "up"]);
+    lab.wait(|| lab.cli(&["interface", "show", "carrier0"])[0]["operstate"] == "UP");
+    let wan = links.iter().find(|r| r["ifname"] == "wan0").unwrap();
+    let expected: Value =
+        serde_json::from_str(&ip(&["-j", "address", "show", "dev", "wan0"])).unwrap();
+    for key in ["ifindex", "ifname", "mtu", "address", "flags", "operstate"] {
+        assert_eq!(wan[key], expected[0][key], "{key}");
+    }
+    for (family, local, prefix) in [("inet", "192.0.2.5", 24), ("inet6", "2001:db8:1::5", 64)] {
+        assert!(
+            wan["addr_info"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["family"] == family && a["local"] == local && a["prefixlen"] == prefix)
+        );
+    }
+
+    // 在打开草稿的同时查询正在生效的地址，内核地址变动应立即可见。
+    ip(&["addr", "add", "192.0.2.99/32", "dev", "wan0"]);
+    let mut shell = lab
+        .cmd()
+        .arg("shell")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    shell
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"configure\nrun show interfaces wan0\n")
+        .unwrap();
+    let current: Value = serde_json::from_str(&good(shell.wait_with_output().unwrap())).unwrap();
+    assert_eq!(current.as_array().unwrap().len(), 1);
+    assert_eq!(current[0]["ifname"], "wan0");
+    assert!(
+        current[0]["addr_info"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["local"] == "192.0.2.99")
+    );
+    assert!(
+        !lab.cmd()
+            .args(["interface", "show", "absent0"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(lab.cli(&["status"]), before);
+}

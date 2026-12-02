@@ -1,43 +1,16 @@
 //! Linux 路由适配。所有命令仅使用固定的系统程序和独立参数。
 use super::{Backend, Installed, Route};
+use crate::iproute2::{ip, rows};
 use serde_json::{Value, json};
 use std::{
     fs,
     io::{Error, Result},
     path::Path,
-    process::Command,
 };
 
 /// 观察与修改都发生在管理进程所在的网络命名空间。
 pub struct Linux;
 
-fn ip(args: &[&str]) -> Result<Vec<u8>> {
-    if !cfg!(target_os = "linux") {
-        return Err(Error::other("route operations require Linux"));
-    }
-    let path = ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip", "/bin/ip"]
-        .into_iter()
-        .find(|p| Path::new(p).is_file())
-        .ok_or_else(|| Error::other("iproute2 is required"))?;
-    let out = Command::new("/usr/bin/timeout")
-        .args(["-k", "1", "3", path])
-        .args(args)
-        .env("LC_ALL", "C")
-        .output()?;
-    if !out.status.success() {
-        return Err(Error::other(format!(
-            "ip {}: {} {}",
-            args.join(" "),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(out.stdout)
-}
-
-fn rows(args: &[&str]) -> Result<Vec<Value>> {
-    Ok(serde_json::from_slice(&ip(args)?)?)
-}
 fn family(r: &Route) -> &'static str {
     if r.v6() { "-6" } else { "-4" }
 }

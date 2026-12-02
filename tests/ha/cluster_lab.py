@@ -148,6 +148,15 @@ def topology(lab, managed=False):
     candidate_probes(lab, managed)
 
 
+def interface_inventory_is_node_local(lab):
+    # 两个节点有同名出口和地址，以各自的 MAC 区分接口归属。
+    for n, num in (("a", 1), ("b", 2)):
+        rows = json.loads(lab.call(n, "interface", "show", "eth1").stdout)
+        assert len(rows) == 1 and rows[0]["address"] == lab.mac(1, num)
+        assert rows[0]["ifname"] == "eth1"
+    assert lab.cli("interface", "show", check=False).returncode != 0
+
+
 def interactive_commit_and_confirm_after_takeover(lab):
     def shell(node, lines, check=True):
         return subprocess.run(

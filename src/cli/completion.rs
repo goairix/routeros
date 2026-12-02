@@ -15,6 +15,7 @@ use std::{
 
 const OPERATIONS: &[&str] = &[
     "configure",
+    "show interfaces [NAME]",
     "show route",
     "show status",
     "show ha",
@@ -33,6 +34,7 @@ const CONFIGURATION: &[&str] = &[
     "commit --confirm-within SECONDSs",
     "confirm ID",
     "discard",
+    "run show interfaces [NAME]",
     "run show route",
     "run show status",
     "run show ha",
@@ -40,9 +42,10 @@ const CONFIGURATION: &[&str] = &[
     "exit",
 ];
 
-/// 大写开头的词由管理员填写，例如 IPv6 前缀或限时提交的秒数。
+/// 大写占位符由管理员填写，方括号表示可省略的末尾参数。
 fn parameter(word: &str) -> bool {
-    word.starts_with(|c: char| c.is_ascii_uppercase())
+    word.trim_start_matches('[')
+        .starts_with(|c: char| c.is_ascii_uppercase())
 }
 
 /// 消耗光标前已输入的完整词，返回此分支尚可输入的部分。
@@ -142,6 +145,7 @@ mod tests {
         };
         assert_eq!(candidates(false, "con", 3).1, ["configure ", "confirm "]);
         assert_eq!(candidates(true, "con", 3).1, ["confirm "]);
+        assert_eq!(candidates(false, "show int", 8).1, ["interfaces "]);
         let route = "set routing static 2001:db8::/64 metric 50 ";
         assert_eq!(candidates(true, route, route.len()).1, ["dev ", "via "]);
         for line in [
@@ -149,6 +153,7 @@ mod tests {
             "commit --confirm-within ",
             "confirm ",
             "run show invalid ",
+            "run show interfaces ",
         ] {
             assert!(candidates(true, line, line.len()).1.is_empty(), "{line}");
         }

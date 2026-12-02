@@ -339,6 +339,11 @@ fn shell_edits_private_normalized_routes_and_stops_on_script_errors() {
         2
     );
     assert!(diff.contains("没有未提交的变更"));
+    let interface_help = shell("show ?\nconfigure\nrun show ?\n");
+    assert!(interface_help.status.success());
+    let usage = String::from_utf8(interface_help.stdout).unwrap();
+    assert!(usage.lines().any(|s| s == "show interfaces [NAME]"));
+    assert!(usage.lines().any(|s| s == "run show interfaces [NAME]"));
     let help = shell("configure\nset\trouting\tstatic 2001:db8::/64 ?\n");
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("metric N"));

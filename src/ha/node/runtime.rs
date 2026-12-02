@@ -205,7 +205,7 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
             let _ = node.tick();
             next = Instant::now() + Duration::from_millis(150);
         }
-        cli.poll(
+        cli.poll_node(
             next.saturating_duration_since(Instant::now()),
             |r| match r {
                 Request::Status => node.status(None),

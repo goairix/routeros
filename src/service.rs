@@ -75,6 +75,10 @@ pub enum Request {
     },
     /// 查询版本、待确认编号和确认期限。
     Status,
+    /// 查看本机接口和双栈地址；name 缺省时枚举全部接口。
+    InterfaceShow {
+        name: Option<String>,
+    },
     /// 枚举当前命名空间所有路由表。
     RouteShow,
     /// 核对现场并继续上次未能完成的恢复。
@@ -92,6 +96,9 @@ pub enum Request {
 
 #[derive(Serialize, Deserialize)]
 enum Reply {
+    /// 连接线程继承节点的网络命名空间，独立完成查询以免阻塞确认或超时回滚。
+    #[serde(skip)]
+    Interfaces(Option<String>),
     Inventory(Vec<Installed>),
     Part(String),
     End,
@@ -243,16 +250,14 @@ fn accept_clients(listener: UnixListener, jobs: Sender<Job>, node: Option<String
                 };
                 let (tx, rx) = mpsc::channel();
                 jobs.send((req, tx)).map_err(Error::other)?;
-                rx.recv().map_err(Error::other)
+                let rows = match rx.recv().map_err(Error::other)? {
+                    Reply::Interfaces(name) => crate::interfaces::show(name.as_deref())?,
+                    Reply::Inventory(owned) => linux::show(&owned)?,
+                    other => return Ok(other),
+                };
+                Ok(Reply::Ok(Value::Array(rows)))
             })()
             .unwrap_or_else(|e| Reply::Err(e.to_string()));
-            let reply = match reply {
-                Reply::Inventory(owned) => match linux::show(&owned) {
-                    Ok(rows) => Reply::Ok(Value::Array(rows)),
-                    Err(e) => Reply::Err(e.to_string()),
-                },
-                r => r,
-            };
             let _ = send_response(&mut stream, reply);
         })?;
     }
@@ -595,6 +600,7 @@ impl Manager {
                 }
                 return Ok(Reply::Ok(v));
             }
+            Request::InterfaceShow { name } => return Ok(Reply::Interfaces(name)),
             Request::RouteShow => {
                 let owned = self
                     .state
@@ -694,6 +700,7 @@ impl Manager {
             Request::EditRoutes
             | Request::CommitRoutes { .. }
             | Request::Status
+            | Request::InterfaceShow { .. }
             | Request::RouteShow
             | Request::Reconcile
             | Request::Promote { .. }
@@ -751,16 +758,19 @@ impl ArbiterSocket {
         Ok(Self(rx))
     }
     /// 有界等待让节点在没有管理连接时继续处理原确认期限。
-    pub(crate) fn poll(
+    pub(crate) fn poll_node(
         &self,
         wait: Duration,
         handle: impl FnOnce(Request) -> Result<Value>,
     ) -> Result<()> {
         match self.0.recv_timeout(wait) {
             Ok((request, response)) => {
-                let reply = handle(request)
-                    .map(Reply::Ok)
-                    .unwrap_or_else(|e| Reply::Err(e.to_string()));
+                let reply = match request {
+                    Request::InterfaceShow { name } => Reply::Interfaces(name),
+                    other => handle(other)
+                        .map(Reply::Ok)
+                        .unwrap_or_else(|e| Reply::Err(e.to_string())),
+                };
                 let _ = response.send(reply);
                 Ok(())
             }

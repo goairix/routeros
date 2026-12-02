@@ -15,6 +15,7 @@ macro_rules! cluster_cases {
 }
 
 cluster_cases!(
+    interface_inventory_is_node_local,
     interactive_commit_and_confirm_after_takeover,
     cancelled_receipt_cannot_reactivate_after_restart,
     promotion_precedes_activation,

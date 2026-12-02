@@ -225,6 +225,10 @@ fn command(
 /// 内核实况、节点角色和历史事务由原有的服务查询返回，避免从草稿推断运行状态。
 fn show(dir: &Path, args: &[&str], out: &mut impl Write) -> Result<()> {
     let req = match args {
+        ["interfaces"] => Request::InterfaceShow { name: None },
+        ["interfaces", name] => Request::InterfaceShow {
+            name: Some((*name).to_owned()),
+        },
         ["route"] => Request::RouteShow,
         ["status" | "ha"] => Request::Status,
         ["transaction", "--request-id", id] if routeros::ha::node::valid_request_id(id) => {
