@@ -5,12 +5,12 @@ import os
 import signal
 from pathlib import Path
 import socket
-import struct
 import subprocess
 import time
 
 from gate_lab import CASE, CLI, run
-from route_lab import BOTH, V4, V6, Monitor, Routers, wait
+from messages import decision, exchange, intercept, replay
+from route_lab import BOTH, V4, V6, Monitor, Routers, seed_owned, wait
 
 
 def seed(lab):
@@ -127,7 +127,7 @@ def candidate_probes(lab, expected):
         assert out.returncode == (0 if expected else 1), (family, host, out)
 
 
-def topology(lab):
+def topology(lab, managed=False):
     # 探针的目的地址仅可经候选静态路由到达。另用 Lab.probes 单独测基线连通性。
     for fam, host, route, via in [
         ("-4", "198.51.100.7/32", V4, "10.31.1.1"),
@@ -145,98 +145,7 @@ def topology(lab):
         )
         lab.ip("x", fam, "route", "add", route["destination"], "via", via)
     lab.probes(True)
-    candidate_probes(lab, False)
-
-
-def exchange(path, data, binary=False):
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(5)
-        s.connect(str(path))
-        s.sendall(data)
-        with s.makefile("rb") as f:
-            return frame(f) if binary else f.readline()
-
-
-def frame(f):
-    prefix = f.read(4)
-    if not prefix:
-        return b""
-    (size,) = struct.unpack(">I", prefix)
-    assert 0 < size <= 8 * 1024 * 1024
-    data = f.read(size)
-    assert len(data) == size
-    return prefix + data
-
-
-def json_frame(obj):
-    return json.dumps(obj).encode() + b"\n"
-
-
-def replay(lab, command):
-    return json.loads(
-        exchange(lab.arb / "node-0.sock", json_frame({"decide": command}))
-    )
-
-
-@contextlib.contextmanager
-def intercept(path, *, binary=False):
-    """仅截留一个匹配帧。找到后立即恢复监听路径，其他节点和并行操作仍可正常通信。"""
-    backup = path.with_suffix(".original")
-    path.rename(backup)
-    with contextlib.ExitStack() as stack:
-
-        def restore():
-            if backup.exists():
-                path.unlink(missing_ok=True)
-                backup.rename(path)
-
-        stack.callback(restore)
-        listener = stack.enter_context(
-            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        )
-        listener.bind(str(path))
-        listener.listen()
-        listener.settimeout(7)
-
-        def capture(predicate, *, after=False):
-            end = time.monotonic() + 8
-            while time.monotonic() < end:
-                conn, _ = listener.accept()
-                conn.settimeout(6)
-                with contextlib.ExitStack() as channel:
-                    channel.enter_context(conn)
-                    reader = channel.enter_context(conn.makefile("rb"))
-                    if binary:
-                        head = frame(reader)
-                        obj = json.loads(head[4:])
-                        raw = head + frame(reader) + frame(reader)
-                    else:
-                        raw = reader.readline()
-                        obj = json.loads(raw)
-                    reply = exchange(backup, raw, binary) if after else None
-                    if predicate(obj, reply):
-                        restore()
-                        stack.enter_context(channel.pop_all())
-                        return conn, raw, reply
-                    conn.sendall(reply if after else exchange(backup, raw, binary))
-            raise TimeoutError("matching test frame")
-
-        yield capture
-
-
-def decision(kind, request):
-    def matches(obj, _):
-        command = obj.get("decide") if isinstance(obj, dict) else None
-        if not isinstance(command, dict) or kind not in command:
-            return False
-        body = command[kind]
-        return (
-            body["receipt"]["ticket"]["request"]
-            if kind == "Activate"
-            else body.get("request", body.get("id"))
-        ) == request
-
-    return matches
+    candidate_probes(lab, managed)
 
 
 def cancelled_receipt_cannot_reactivate_after_restart(lab):
@@ -546,8 +455,9 @@ def clock_boundary(lab, rewind):
         client = start_cli(lab, "a", "confirm", "42", "--request-id", "ack")
         conn, raw, _ = capture(decision("ConfirmAs", "window"))
         # 精确边界直接给仲裁进程 D；回拨场景保留真实 BOOTTIME 直到原窗口耗尽。
-        wall = st["deadline_ms"] - (60000 if rewind else 0)
+        wall = -60000 if rewind else st["deadline_ms"]
         (lab.root / "wall").write_text(str(wall))
+        assert time.time() * 1000 < st["deadline_ms"]
         if rewind:
             sample = replay(lab, "Tick")["Ok"]
             assert (
@@ -646,8 +556,42 @@ def delayed_time_sample(lab):
     candidate_probes(lab, False)
 
 
+def seed_standby_conflict(lab):
+    seed_owned(lab)
+    lab.change("b", "add", V4)
+
+
+def standby_bootstrap_preserves_identical_external_route(lab):
+    wait(lambda: lab.status_of("b")["application"] == "partial")
+    st = lab.status_of("b")
+    assert (
+        st["gate"] == "closed"
+        and st["route_conflicts"][0]["destination"] == V4["destination"]
+    ), st
+    assert not lab.rows("b", V6) and lab.rows("b", V4)[0]["gateway"] == V4["via"]
+    assert not any(
+        r["managed"] for r in json.loads(lab.call("b", "route", "show").stdout)
+    )
+    result(commit(lab, "a", "before-catchup"), False)
+    lab.change("b", "del", V4)
+    lab.call("b", "route", "reconcile")
+    await_state(lab, "b", 1, "closed")
+    assert (
+        len(
+            [
+                r
+                for r in json.loads(lab.call("b", "route", "show").stdout)
+                if r["managed"]
+            ]
+        )
+        == 2
+    )
+    assert result(commit(lab, "a", "after-catchup"), True)["pending_id"] > 1
+
+
 if __name__ == "__main__":
     with contextlib.ExitStack() as cleanup:
-        lab = Routers(cleanup, seed)
-        topology(lab)
+        conflict = CASE == "standby_bootstrap_preserves_identical_external_route"
+        lab = Routers(cleanup, seed_standby_conflict if conflict else seed)
+        topology(lab, managed=conflict)
         globals()[CASE](lab)

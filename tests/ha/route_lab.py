@@ -1,14 +1,11 @@
 """HA 双节点路由测试只操作由 Lab 新建的命名空间。"""
 import contextlib
 import json
-import os
-import signal
-import socket
-import threading
 import subprocess
 import time
 
 from gate_lab import Lab, CLI, CASE, run
+from messages import decision, intercept
 
 V4 = {"destination": "198.51.100.0/24", "via": "10.31.2.2", "dev": "eth2", "metric": 42}
 V6 = {"destination": "2001:db8:9::/64", "via": "fd42:2::2", "dev": "eth2", "metric": 42}
@@ -26,10 +23,11 @@ class Routers(Lab):
     def __init__(self, stack, seed=lambda _: None):
         super().__init__(stack, seed)
         self.nodes = {}
-        self.start_node("a")
-        self.start_node("b")
+        # 先由隔离控制器接线，再启动节点：引导冲突时备机会持续持锁核对路由。
         self.promote("A", 1)
         self.cli("ha", "rejoin", "--node", "B")
+        self.start_node("a")
+        self.start_node("b")
         wait(lambda: self.status_of("a")["gate"] == "open")
 
     def call(self, n, *args, check=True):
@@ -309,62 +307,11 @@ def bootstrap_ownership_and_standby_catchup():
     assert digests[0] != digests[1]
 
 
-@contextlib.contextmanager
-def lose_confirmation(lab):
-    """只截断 A 的确认回执。仲裁器发出完整的 Confirmed 后立即停止 A。"""
-    path = lab.arb / "node-0.sock"
-    real = lab.arb / "original.sock"
-    path.rename(real)
-    hit = threading.Event()
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-        listener.bind(str(path))
-        listener.listen()
-        listener.settimeout(0.2)
-        stop = threading.Event()
-
-        def forward():
-            while not stop.is_set():
-                try:
-                    conn, _ = listener.accept()
-                except socket.timeout:
-                    continue
-                with conn, socket.socket(
-                    socket.AF_UNIX, socket.SOCK_STREAM
-                ) as upstream:
-                    upstream.settimeout(4)
-                    conn.settimeout(4)
-                    with conn.makefile("rb") as src, upstream.makefile("rb") as dst:
-                        request = src.readline()
-                        upstream.connect(str(real))
-                        upstream.sendall(request)
-                        response = dst.readline()
-                        if "ConfirmAs" in json.loads(request).get("decide", {}):
-                            assert (
-                                json.loads(response)["Ok"]["record"]["phase"]
-                                == "confirmed"
-                            ), response
-                            os.kill(lab.nodes["a"].pid, signal.SIGSTOP)
-                            hit.set()
-                            return
-                        conn.sendall(response)
-
-        thread = threading.Thread(target=forward, daemon=True)
-        thread.start()
-        try:
-            yield hit
-        finally:
-            stop.set()
-            thread.join(timeout=5)
-            assert not thread.is_alive()
-            path.unlink()
-            real.rename(path)
-
-
 def confirmed_reply_lost_before_restart(lab):
     v = lab.commit(BOTH, "commit-first", 5)
     deadline = lab.status_of("a")["deadline_ms"] / 1000
     events = Monitor(lab)
-    with lose_confirmation(lab) as hit:
+    with intercept(lab.arb / "node-0.sock") as capture:
         client = subprocess.Popen(
             [
                 CLI,
@@ -377,7 +324,8 @@ def confirmed_reply_lost_before_restart(lab):
             ]
         )
         lab.stack.callback(lab.stop, client)
-        assert hit.wait(4), "confirmation was not durable"
+        _, _, reply = capture(decision("ConfirmAs", "commit-first"), after=True)
+        assert json.loads(reply)["Ok"]["record"]["phase"] == "confirmed"
         lab.stop(lab.nodes["a"])
         assert client.wait(timeout=5) != 0
     lab.stop(lab.server)

@@ -26,7 +26,9 @@ int clock_gettime(clockid_t id, struct timespec *ts) {
         FILE *f = fopen(path, "r");
         if (f != NULL) {
             long long ms;
-            if (fscanf(f, "%lld", &ms) == 1 && ms > 0) {
+            if (fscanf(f, "%lld", &ms) == 1 && ms != 0) {
+                /* 负数为相对真实墙钟的毫秒偏移，正数为精确的绝对截止时刻。 */
+                if (ms < 0) ms += (long long)ts->tv_sec * 1000 + ts->tv_nsec / 1000000;
                 ts->tv_sec = ms / 1000;
                 ts->tv_nsec = (ms % 1000) * 1000000;
                 mark("HA_LAB_CLOCK_HIT");
