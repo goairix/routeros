@@ -223,7 +223,7 @@ pub fn context() -> Result<Context> {
     if !cfg!(target_os = "linux") {
         return Err(Error::other("route operations require Linux"));
     }
-    let ns = fs::read_link("/proc/self/ns/net")?;
+    let ns = fs::read_link("/proc/thread-self/ns/net")?;
     let system = if fs::read_link("/proc/1/ns/net").is_ok_and(|n| n == ns)
         && fs::read_to_string("/proc/1/comm").is_ok_and(|v| v.trim() == "systemd")
     {

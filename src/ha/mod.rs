@@ -1,5 +1,6 @@
 //! 集群传输的配置正文，只含两端共有的逻辑路由身份。
 pub mod authority;
+pub mod bootstrap;
 
 use crate::{
     routes::{Route, normalize_routes},

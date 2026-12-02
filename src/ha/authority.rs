@@ -259,6 +259,24 @@ impl Authority {
         initial: ImageRef,
         initial_high_water: u64,
     ) -> Result<Self> {
+        let (ledger, checkpoint) = Self::seed(cluster, nodes, initial, initial_high_water)?;
+        store
+            .create_ha(HaSnapshot::Authority, &ledger)
+            .map_err(SaveError::into_io)?;
+        Ok(Self {
+            store,
+            ledger,
+            checkpoint,
+            frozen: false,
+            retry_clock: None,
+        })
+    }
+    fn seed(
+        cluster: String,
+        nodes: [String; 2],
+        initial: ImageRef,
+        initial_high_water: u64,
+    ) -> Result<(Ledger, Checkpoint)> {
         let ledger = Ledger {
             nodes,
             role: Role {
@@ -273,16 +291,19 @@ impl Authority {
         };
         ledger.validate()?;
         let checkpoint = ledger.checkpoint()?;
-        store
-            .create_ha(HaSnapshot::Authority, &ledger)
-            .map_err(SaveError::into_io)?;
-        Ok(Self {
-            store,
-            ledger,
-            checkpoint,
-            frozen: false,
-            retry_clock: None,
-        })
+        Ok((ledger, checkpoint))
+    }
+    /// 同一引导参数确定唯一的无主初始决定；中断恢复时只允许匹配此状态。
+    pub(super) fn seed_checkpoint(
+        cluster: String,
+        nodes: [String; 2],
+        initial: ImageRef,
+        high_water: u64,
+    ) -> Result<Checkpoint> {
+        Ok(Self::seed(cluster, nodes, initial, high_water)?.1)
+    }
+    pub(super) fn store_mut(&mut self) -> &mut Store {
+        &mut self.store
     }
     /// expected 必须来自独立可信的最后决定或人工核实，不可从待恢复文件自行推导。
     pub fn open(store: Store, expected: &Checkpoint) -> Result<Self> {

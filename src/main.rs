@@ -7,7 +7,7 @@ use std::{
     process::ExitCode,
 };
 
-const USAGE: &str = "routeros --state-dir DIR {serve | status | route show | route reconcile | confirm ID | commit --file PATH --confirm-within 30s}";
+const USAGE: &str = "routeros --state-dir DIR {serve | ha init --config FILE | ha arbiter | status | route show | route reconcile | confirm ID | commit --file PATH --confirm-within 30s}";
 
 /// serve 在本进程管理配置；其他子命令读入参数并联系同一状态目录的服务。
 fn run() -> Result<()> {
@@ -20,6 +20,12 @@ fn run() -> Result<()> {
     }
     let dir = Path::new(dir);
     let req = match (operation.to_str(), rest) {
+        (Some("ha"), [init, flag, file]) if init == "init" && flag == "--config" => {
+            return routeros::ha::bootstrap::init(dir, Path::new(file));
+        }
+        (Some("ha"), [action]) if action == "arbiter" => {
+            return routeros::ha::bootstrap::serve(dir);
+        }
         (Some("serve"), []) => return service::serve(dir),
         (Some("status"), []) => Request::Status,
         (Some("route"), [action]) if action == "show" => Request::RouteShow,

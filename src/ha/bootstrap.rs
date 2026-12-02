@@ -1,0 +1,425 @@
+//! 在三份私有目录锁内完成显式引导。完成标志最后写入，整个阶段保持无主。
+use super::{
+    ConfigImage,
+    authority::{Authority, Checkpoint, ImageRef},
+    digest,
+    replica::Replica,
+};
+use crate::{
+    routes::{Route, linux, recovery},
+    store::{HaSnapshot as Kind, SaveError, Store, private_dir},
+    transaction::State,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    fs,
+    io::{Error, ErrorKind, Result},
+    path::{Path, PathBuf},
+};
+
+/// ports 是隔离控制器所在命名空间的业务对端，netns 是节点所在的可选 Linux 命名空间。
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Node {
+    id: String,
+    dir: PathBuf,
+    ports: Vec<String>,
+    #[serde(default)]
+    netns: Option<String>,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    cluster: String,
+    arbiter_dir: PathBuf,
+    nodes: [Node; 2],
+}
+
+fn label(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+}
+/// 只解析父目录；最终组件若是符号链接则拒绝，防止把两个角色指向同一现场。
+fn location(p: &Path) -> Result<PathBuf> {
+    let parent = p
+        .parent()
+        .ok_or_else(|| Error::other("expected state directory path"))?;
+    let name = p
+        .file_name()
+        .ok_or_else(|| Error::other("expected state directory name"))?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let out = fs::canonicalize(parent)?.join(name);
+    match fs::symlink_metadata(&out) {
+        Ok(_) => private_dir(&out)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    Ok(out)
+}
+impl Config {
+    fn validate(&mut self, dir: &Path) -> Result<()> {
+        if !label(&self.cluster) || self.nodes[0].id == self.nodes[1].id {
+            return Err(Error::other("invalid cluster or duplicate node identity"));
+        }
+        self.arbiter_dir = location(&self.arbiter_dir)?;
+        if self.arbiter_dir != location(dir)? {
+            return Err(Error::other(
+                "state directory must identify the configured arbiter",
+            ));
+        }
+        let mut dirs = vec![self.arbiter_dir.clone()];
+        let mut ports = HashSet::new();
+        for n in &mut self.nodes {
+            n.dir = location(&n.dir)?;
+            if !label(&n.id)
+                || n.netns.as_deref().is_some_and(|v| !label(v))
+                || n.ports.is_empty()
+                || n.ports
+                    .iter()
+                    .any(|p| !label(p) || p.len() > 15 || !ports.insert(p.clone()))
+                || dirs
+                    .iter()
+                    .any(|d| d.starts_with(&n.dir) || n.dir.starts_with(d))
+            {
+                return Err(Error::other(
+                    "invalid node, overlapping directory or isolation port",
+                ));
+            }
+            dirs.push(n.dir.clone());
+        }
+        Ok(())
+    }
+    fn ids(&self) -> [String; 2] {
+        self.nodes.clone().map(|n| n.id)
+    }
+}
+
+/// 子目录中保存的头部另持仲裁初始指纹。原单机状态保留在本节点的备份内。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    ha_format: u32,
+    cluster: String,
+    node: String,
+    config_digest: [u8; 32],
+    checkpoint: Checkpoint,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Backup {
+    binding: Binding,
+    #[serde(deserialize_with = "Option::deserialize")]
+    original: Option<String>,
+}
+/// 原始快照只以摘要出现在仲裁目录，Linux 接口身份和原件留在节点。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    config: Config,
+    sources: [Option<[u8; 32]>; 2],
+    base: ImageRef,
+    high_water: u64,
+    checkpoint: Checkpoint,
+    complete: bool,
+}
+impl Manifest {
+    fn binding(&self, i: usize) -> Result<Binding> {
+        Ok(Binding {
+            ha_format: 1,
+            cluster: self.config.cluster.clone(),
+            node: self.config.nodes[i].id.clone(),
+            config_digest: digest(&serde_json::to_vec(&self.config)?),
+            checkpoint: self.checkpoint,
+        })
+    }
+}
+
+struct History {
+    original: Option<String>,
+    version: u64,
+    high_water: u64,
+    bytes: Vec<u8>,
+}
+impl History {
+    fn hash(&self) -> Option<[u8; 32]> {
+        self.original.as_ref().map(|s| digest(s.as_bytes()))
+    }
+    /// 备份存在时只接受原件本身或同一绑定头，禁止覆盖中断后被外部改写的状态。
+    fn read(
+        store: &Store,
+        node: &Node,
+        expected: Option<&Binding>,
+        complete: bool,
+    ) -> Result<Self> {
+        let current = store.original()?;
+        let original = if store.contains(Kind::Backup)? {
+            let b: Backup = store.read_ha(Kind::Backup)?;
+            let bound = current
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Binding>(s).ok())
+                .as_ref()
+                == Some(&b.binding);
+            if expected != Some(&b.binding) || (!bound && (complete || current != b.original)) {
+                return Err(Error::other(
+                    "node binding or original snapshot differs from bootstrap",
+                ));
+            }
+            b.original
+        } else {
+            if complete || store.contains(Kind::Replica)? {
+                return Err(Error::other("missing node backup"));
+            }
+            current
+        };
+        let state: State = match &original {
+            Some(raw) => serde_json::from_str(raw)?,
+            None => State::default(),
+        };
+        state.validate()?;
+        if state.pending.is_some()
+            || state
+                .routes
+                .as_ref()
+                .is_some_and(|r| r.journal.is_some() || !r.restore_queue.is_empty())
+        {
+            return Err(Error::other(
+                "pending configuration or route recovery must finish before bootstrap",
+            ));
+        }
+        let managed = verified_routes(node, &state)?;
+        let bytes = ConfigImage::encode(&state.confirmed.config, &managed)?;
+        if bytes.len() > super::wire::IMAGE_LIMIT {
+            return Err(Error::other("baseline exceeds replication image limit"));
+        }
+        Ok(Self {
+            original,
+            version: state.confirmed.id,
+            high_water: state.last_id,
+            bytes,
+        })
+    }
+}
+/// 有所有权记录时，在节点真实命名空间只读回查每个键和接口身份。
+fn verified_routes(node: &Node, state: &State) -> Result<Vec<Route>> {
+    let Some(r) = &state.routes else {
+        return Ok(vec![]);
+    };
+    if r.owned.is_empty() {
+        return Ok(vec![]);
+    }
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            if let Some(ns) = &node.netns {
+                enter_namespace(ns)?;
+            }
+            if linux::context()? != r.context {
+                return Err(Error::other("route ownership namespace or boot mismatch"));
+            }
+            for item in &r.owned {
+                recovery::check(&linux::Linux, &item.route, Some(item))?;
+            }
+            Ok(r.owned.iter().map(|v| v.route.clone()).collect())
+        })
+        .join()
+        .map_err(|_| Error::other("route verification thread stopped"))?
+    })
+}
+#[cfg(target_os = "linux")]
+fn enter_namespace(ns: &str) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let file = fs::File::open(Path::new("/var/run/netns").join(ns))?;
+    // 仅切换短时核验线程；线程退出即释放 namespace 引用。
+    if unsafe { libc::setns(file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(())
+}
+#[cfg(not(target_os = "linux"))]
+fn enter_namespace(_: &str) -> Result<()> {
+    Err(Error::other(
+        "network namespace verification requires Linux",
+    ))
+}
+
+/// 有持久状态的目录只允许取得原锁，不补造丢失的锁文件。
+fn lock_init(dir: &Path) -> Result<Store> {
+    match fs::read_dir(dir) {
+        Ok(mut entries) => {
+            if entries.next().transpose()?.is_some() {
+                Store::open_existing(dir)
+            } else {
+                Store::open(dir)
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Store::open(dir),
+        Err(e) => Err(e),
+    }
+}
+
+/// CLI 指定仲裁目录，所有目录均由当前账户持有。写任何绑定前先核对两份历史。
+pub fn init(dir: &Path, file: &Path) -> Result<()> {
+    let mut cfg: Config = serde_json::from_reader(fs::File::open(file)?)?;
+    cfg.validate(dir)?;
+    let mut coordinator = lock_init(&cfg.arbiter_dir)?;
+    let stores = [lock_init(&cfg.nodes[0].dir)?, lock_init(&cfg.nodes[1].dir)?];
+    if coordinator.original()?.is_some()
+        || coordinator.contains(Kind::Backup)?
+        || coordinator.contains(Kind::Replica)?
+    {
+        return Err(Error::other("arbiter directory already has node state"));
+    }
+    let prior: Option<Manifest> = if coordinator.contains(Kind::Bootstrap)? {
+        Some(coordinator.read_ha(Kind::Bootstrap)?)
+    } else {
+        None
+    };
+    if prior.as_ref().is_some_and(|p| p.config != cfg) {
+        return Err(Error::other("bootstrap configuration differs"));
+    }
+    let complete = prior.as_ref().is_some_and(|p| p.complete);
+    if prior.is_none() && coordinator.contains(Kind::Authority)? {
+        return Err(Error::other("missing arbiter bootstrap record"));
+    }
+    let mut histories = Vec::new();
+    for (i, store) in stores.iter().enumerate() {
+        if store.contains(Kind::Bootstrap)? || store.contains(Kind::Authority)? {
+            return Err(Error::other("node directory contains arbiter state"));
+        }
+        let binding = prior.as_ref().map(|m| m.binding(i)).transpose()?;
+        histories.push(History::read(
+            store,
+            &cfg.nodes[i],
+            binding.as_ref(),
+            complete,
+        )?);
+    }
+    let a = &histories[0];
+    let b = &histories[1];
+    let source = if a.high_water == 0 { b } else { a };
+    if a.high_water > 0 && b.high_water > 0 && (a.version != b.version || a.bytes != b.bytes) {
+        return Err(Error::other("node baseline versions or images differ"));
+    }
+    let base = ImageRef {
+        version: source.version,
+        digest: digest(&source.bytes),
+    };
+    let high_water = a.high_water.max(b.high_water);
+    let checkpoint = Authority::seed_checkpoint(cfg.cluster.clone(), cfg.ids(), base, high_water)?;
+    let mut manifest = Manifest {
+        config: cfg.clone(),
+        sources: [a.hash(), b.hash()],
+        base,
+        high_water,
+        checkpoint,
+        complete,
+    };
+    if let Some(old) = prior {
+        if manifest != old {
+            return Err(Error::other(
+                "bootstrap history changed; inspect original snapshots",
+            ));
+        }
+        coordinator.sync_directory()?;
+    } else {
+        coordinator
+            .create_ha(Kind::Bootstrap, &manifest)
+            .map_err(SaveError::into_io)?;
+    }
+    let mut replicas = Vec::new(); // 两把节点写锁均持有至 complete 落盘。
+    for (i, mut store) in stores.into_iter().enumerate() {
+        let h = &histories[i];
+        let n = &cfg.nodes[i];
+        let peer = &cfg.nodes[1 - i].id;
+        let binding = manifest.binding(i)?;
+        if !store.contains(Kind::Backup)? {
+            store
+                .create_ha(
+                    Kind::Backup,
+                    &Backup {
+                        binding: binding.clone(),
+                        original: h.original.clone(),
+                    },
+                )
+                .map_err(SaveError::into_io)?;
+        }
+        store.sync_directory()?;
+        if !complete {
+            store.bind_node(&binding)?;
+        }
+        let replica = if complete || store.contains(Kind::Replica)? {
+            Replica::open(store, &cfg.cluster, &n.id, peer)?
+        } else {
+            Replica::create(
+                store,
+                &cfg.cluster,
+                &n.id,
+                peer,
+                base,
+                &source.bytes,
+                high_water,
+            )?
+        };
+        if replica.base() != base
+            || replica.high_water() != high_water
+            || replica.image(base)? != source.bytes
+        {
+            return Err(Error::other("replica differs from bootstrap baseline"));
+        }
+        replicas.push(replica);
+    }
+    let mut authority = if complete || coordinator.contains(Kind::Authority)? {
+        Authority::open(coordinator, &checkpoint)?
+    } else {
+        Authority::create(
+            coordinator,
+            cfg.cluster.clone(),
+            cfg.ids(),
+            base,
+            high_water,
+        )?
+    };
+    if !complete {
+        manifest.complete = true;
+        authority
+            .store_mut()
+            .save_ha(Kind::Bootstrap, &manifest)
+            .map_err(SaveError::into_io)?;
+    }
+    Ok(())
+}
+
+/// 当前只开放已完成引导的无主仲裁器状态，换任入口随隔离控制器接入。
+pub fn serve(dir: &Path) -> Result<()> {
+    let store = Store::open_existing(dir)?;
+    let m: Manifest = store.read_ha(Kind::Bootstrap)?;
+    let mut cfg = m.config.clone();
+    cfg.validate(dir)?;
+    if !m.complete || cfg != m.config {
+        return Err(Error::other(
+            "HA bootstrap incomplete or directory mismatch",
+        ));
+    }
+    let seed = Authority::seed_checkpoint(cfg.cluster.clone(), cfg.ids(), m.base, m.high_water)?;
+    if m.checkpoint != seed {
+        return Err(Error::other("bootstrap checkpoint mismatch"));
+    }
+    for (i, n) in cfg.nodes.iter().enumerate() {
+        private_dir(&n.dir)?;
+        let header: Binding = serde_json::from_reader(fs::File::open(n.dir.join("state.json"))?)?;
+        if header != m.binding(i)? {
+            return Err(Error::other("node evidence differs from arbiter seed"));
+        }
+    }
+    let mut a = Authority::open(store, &seed)?;
+    let status = serde_json::json!({"role":{"cluster":cfg.cluster,"term":0,"owner":null},"confirmed_version":m.base.version,"high_water":m.high_water});
+    crate::service::serve_arbiter_status(dir, a.store_mut(), status)
+}

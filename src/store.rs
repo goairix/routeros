@@ -38,6 +38,10 @@ pub struct Store {
 pub enum HaSnapshot {
     Authority,
     Replica,
+    /// 仲裁目录记录跨目录引导是否已经完成。
+    Bootstrap,
+    /// 节点保留其原单机快照的原始字节和绑定身份。
+    Backup,
 }
 
 impl HaSnapshot {
@@ -45,6 +49,8 @@ impl HaSnapshot {
         match self {
             Self::Authority => "ha-authority.json",
             Self::Replica => "ha-replica.json",
+            Self::Bootstrap => "ha-bootstrap.json",
+            Self::Backup => "ha-backup.json",
         }
     }
 }
@@ -130,8 +136,45 @@ impl Store {
         }
     }
 
+    pub(crate) fn contains(&self, kind: HaSnapshot) -> Result<bool> {
+        match fs::symlink_metadata(self.dir.join(kind.name())) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 引导预检只读原字节，空目录不创建默认历史。
+    pub(crate) fn original(&self) -> Result<Option<String>> {
+        let path = self.dir.join("state.json");
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => Ok(Some(fs::read_to_string(path)?)),
+            Ok(_) => Err(Error::other("snapshot must be a regular file")),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 只有调用者已保存并同步原件后，才能原子写入节点的 HA 模式头。
+    pub(crate) fn bind_node(&self, header: &impl Serialize) -> Result<()> {
+        self.replace("state.json", header)
+            .map_err(SaveError::into_io)
+    }
+
     /// 快照路径不存在时初始化；已有但不可读的快照须原样保留。
     pub fn load(&self) -> Result<State> {
+        for kind in [
+            HaSnapshot::Backup,
+            HaSnapshot::Replica,
+            HaSnapshot::Bootstrap,
+            HaSnapshot::Authority,
+        ] {
+            if self.contains(kind)? {
+                return Err(Error::other(
+                    "HA binding or bootstrap present; standalone recovery disabled",
+                ));
+            }
+        }
         let path = self.dir.join("state.json");
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_file() => (),

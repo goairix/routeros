@@ -603,9 +603,20 @@ impl Manager {
 }
 
 /// 运行唯一写入者，即使所有 CLI 均已退出，也会唤醒并检查待确认版本。
-pub fn serve(dir: &Path) -> Result<()> {
-    let mut manager = Manager::open(dir)?;
-    manager.store.remove_stale_socket()?;
+pub(crate) fn serve_arbiter_status(dir: &Path, store: &Store, status: Value) -> Result<()> {
+    for (request, response) in listen(dir, store)? {
+        let reply = match request {
+            Request::Status => Reply::Ok(status.clone()),
+            _ => Reply::Err("arbiter has no forwarding role".into()),
+        };
+        let _ = response.send(reply);
+    }
+    Err(Error::other("arbiter listener stopped"))
+}
+
+/// 单机与仲裁器共用私有管理套接字、连接数限制和逐帧超时。
+fn listen(dir: &Path, store: &Store) -> Result<mpsc::Receiver<Job>> {
+    store.remove_stale_socket()?;
     let path = dir.join("control.sock");
     let listener = UnixListener::bind(&path)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
@@ -615,6 +626,12 @@ pub fn serve(dir: &Path) -> Result<()> {
             eprintln!("socket listener failed: {e}")
         }
     })?;
+    Ok(rx)
+}
+
+pub fn serve(dir: &Path) -> Result<()> {
+    let mut manager = Manager::open(dir)?;
+    let rx = listen(dir, &manager.store)?;
     loop {
         manager.expire(wall_ms()?)?;
         let job = match manager.budget {
