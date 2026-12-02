@@ -74,7 +74,12 @@ impl Records {
                 }
             }
         }
-        if !rollback {
+        let selection = self.installed.node.is_some()
+            && self.installed.node == next.node
+            && self.installed.draining == next.draining;
+        if !rollback && selection {
+            linux::update_selection(&self.installed, &next, false)?;
+        } else if !rollback {
             linux::verify(&self.installed)?;
         }
         self.restoring = rollback;
@@ -82,6 +87,8 @@ impl Records {
         save(self)?;
         if rollback {
             linux::restore(&self.installed, &next)?;
+        } else if selection {
+            linux::update_selection(&self.installed, &next, true)?;
         } else {
             linux::transition(&self.installed, &next, false)?;
         }

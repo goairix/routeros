@@ -15,7 +15,9 @@ const MASK: u32 = 0x0f00_0000;
 const KEEP: u32 = !MASK;
 const CHECK: u32 = 3 << 24;
 const TABLE: u32 = 18901;
-const PRIORITY: u32 = 32760;
+const PRIORITY: u32 = 32759;
+/// 首包交给 RPDB 再验一次非默认目的（包括黑洞和禁止路由），该位不写入 conntrack。
+const FIRST: u32 = 4 << 24;
 const NAME: &str = "routeros_wan";
 
 /// 业务连接与本机探测共享同一条线路的策略表。
@@ -110,6 +112,7 @@ impl Plane {
         if self.draining {
             return s;
         }
+        rule("ct state != new return".into());
         rule(format!("meta mark & {MASK:#x} != 0 return"));
         rule(format!("ct mark & {MASK:#x} != 0 return"));
         // 用临时 mark 单独查询“外部策略或更具体路由”，查询后立即恢复保留位。
@@ -136,9 +139,10 @@ impl Plane {
                 } else {
                     String::new()
                 };
-                let mark = (i + 1) << 24;
+                let mark = ((i + 1) as u32) << 24;
+                let first = mark | FIRST;
                 rule(format!(
-                    "meta nfproto {nf} {hash}ct mark set ct mark | {mark:#x} meta mark set meta mark | {mark:#x} return"
+                    "meta nfproto {nf} {hash}ct mark set ct mark | {mark:#x} meta mark set meta mark | {first:#x} return"
                 ));
             }
             if *exits == [false, false] {
@@ -219,10 +223,10 @@ fn entries(plane: &Plane) -> Entries {
         if plane.path(f, 0).is_none() && plane.path(f, 1).is_none() {
             continue;
         }
-        let mut rule = |offset: u32, mark: u32, action: &str, attr: Value| {
+        let mut rule = |offset: u32, mark: u32, mask: u32, action: &str, attr: Value| {
             let priority = PRIORITY + offset;
-            let args = format!("pref {priority} fwmark {mark:#x}/{MASK:#x} {action}");
-            let mut row = json!({"priority":priority,"src":"all","fwmark":format!("{mark:#x}"),"fwmask":format!("{MASK:#x}")});
+            let args = format!("pref {priority} fwmark {mark:#x}/{mask:#x} {action}");
+            let mut row = json!({"priority":priority,"src":"all","fwmark":format!("{mark:#x}"),"fwmask":format!("{mask:#x}")});
             row.as_object_mut()
                 .unwrap()
                 .extend(attr.as_object().unwrap().clone());
@@ -236,21 +240,36 @@ fn entries(plane: &Plane) -> Entries {
         };
         rule(
             0,
-            CHECK,
+            FIRST,
+            FIRST,
             "lookup main suppress_prefixlength 0",
             json!({"table":"254","suppress_prefixlen":0}),
         );
-        rule(1, CHECK, "unreachable", json!({"action":"7"}));
+        rule(
+            1,
+            CHECK,
+            MASK,
+            "lookup main suppress_prefixlength 0",
+            json!({"table":"254","suppress_prefixlen":0}),
+        );
+        rule(2, CHECK, MASK, "unreachable", json!({"action":"7"}));
         for i in 0..2 {
             let table = TABLE + i;
             let mark = line_mark(i as usize).expect("two line slots");
             rule(
-                2 + 2 * i,
+                3 + 2 * i,
                 mark,
+                MASK & !FIRST,
                 &format!("lookup {table}"),
                 json!({"table":table.to_string()}),
             );
-            rule(3 + 2 * i, mark, "unreachable", json!({"action":"7"}));
+            rule(
+                4 + 2 * i,
+                mark,
+                MASK & !FIRST,
+                "unreachable",
+                json!({"action":"7"}),
+            );
         }
         for i in 0..2 {
             let Some(p) = plane.path(f, i) else { continue };
@@ -283,7 +302,7 @@ fn observe() -> Result<BTreeMap<Key, Value>> {
     for f in 0..2 {
         for row in iproute2::rows(&["-N", "-j", family(f), "rule", "show"])? {
             let priority = row["priority"].as_u64().unwrap_or(u64::MAX);
-            if (32760..32766).contains(&priority)
+            if (32759..32766).contains(&priority)
                 && seen.insert(Key::Rule(f, priority as u32), row).is_some()
             {
                 return Err(invalid("duplicate priority in WAN rule range"));
@@ -357,7 +376,7 @@ fn audit_marks() -> Result<()> {
     }
     for f in 0..2 {
         for row in iproute2::rows(&["-N", "-j", family(f), "rule", "show"])? {
-            if (32760..32766).contains(&row["priority"].as_u64().unwrap_or_default()) {
+            if (32759..32766).contains(&row["priority"].as_u64().unwrap_or_default()) {
                 continue;
             }
             if row.get("fwmark").is_some() {
@@ -533,4 +552,58 @@ pub fn slot_in_use(slot: usize) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// 运行时按线路检查实际默认路由。接口掉线或内核撤路不会使其他线路的探测失效。
+pub(crate) fn available_paths(plane: &Plane) -> Result<[[bool; 2]; 2]> {
+    let installed = entries(plane);
+    let mut availability = [[false; 2]; 2];
+    let links = iproute2::rows(&["-j", "link", "show"])?;
+    let seen = observe()?;
+    for (f, available) in availability.iter_mut().enumerate() {
+        for (i, up) in available.iter_mut().enumerate() {
+            let Some(p) = plane.path(f, i) else { continue };
+            let key = Key::Route(f, TABLE + i as u32);
+            *up = installed
+                .get(&key)
+                .is_some_and(|e| seen.get(&key) == Some(&e.row))
+                && links.iter().any(|l| {
+                    l["ifname"] == p.dev
+                        && l["flags"].as_array().is_some_and(|flags| {
+                            flags.iter().any(|v| v == "UP") && flags.iter().any(|v| v == "LOWER_UP")
+                        })
+                });
+        }
+    }
+    Ok(availability)
+}
+
+/// 线路健康变化只可替换分类器。已退出选择的线路可以缺路，但任何外部对象仍须保留。
+pub(crate) fn update_selection(before: &Plane, after: &Plane, apply: bool) -> Result<()> {
+    let mut want = entries(after);
+    let seen = observe()?;
+    for (f, exits) in after.exits.iter().enumerate() {
+        for (i, enabled) in exits.iter().enumerate() {
+            let key = Key::Route(f, TABLE + i as u32);
+            if !enabled && !seen.contains_key(&key) {
+                want.remove(&key);
+            }
+        }
+    }
+    if seen != want.into_iter().map(|(k, v)| (k, v.row)).collect()
+        || current()? != expected(before)?
+    {
+        return Err(invalid("WAN selection conflicts with kernel ownership"));
+    }
+    audit_marks()?;
+    if apply {
+        run(
+            &["/usr/sbin/nft", "-f", "-"],
+            &format!("delete table inet routeros_wan\n{}", after.batch()),
+        )?;
+        if current()? != expected(after)? {
+            return Err(invalid("WAN selection readback mismatch"));
+        }
+    }
+    Ok(())
 }

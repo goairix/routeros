@@ -99,6 +99,11 @@ impl Runtime {
             self.round = self.round.saturating_add(1 + skipped);
             self.next = Some(now + std::time::Duration::from_secs(1));
         }
+        let paths = if due && installed.node.as_ref() == Some(&n) {
+            Some(super::linux::available_paths(installed)?)
+        } else {
+            None
+        };
         let mut exits = [[false; 2]; 2];
         let mut families = Vec::new();
         for (f, selected) in exits.iter_mut().enumerate() {
@@ -148,7 +153,7 @@ impl Runtime {
                         {
                             Ok(r) => {
                                 sample.probe = Some(r);
-                                sample.usable = true;
+                                sample.usable = paths.as_ref().is_none_or(|up| up[f][i]);
                                 sample.error = None;
                             }
                             Err(e) => {

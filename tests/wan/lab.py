@@ -95,6 +95,9 @@ def dataplane():
         got=flow(4,"udp",41110,2)
         assert got=="2x",got
         assert flow(4,"udp",41111,3)=="2x"
+        run("ip","route","add","blackhole","198.51.100.1/32")
+        assert flow(4,"udp",41114)=="unreachable", "WAN bypassed an explicit blackhole"
+        run("ip","route","del","blackhole","198.51.100.1/32")
         install([False,False],a)
         assert flow(4,"udp",41112)=="unreachable"
         assert flow(4,"udp",41002)=="2x"

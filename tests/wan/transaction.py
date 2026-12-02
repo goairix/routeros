@@ -51,6 +51,11 @@ def verify(binary, node, flow, procs):
     loss(2,True)
     wait(lambda:readings()[0]["reason"]=="all_down")
     assert flow(4,"udp",42304)=="1x"
+    subprocess.run(["ip","route","del","table","18901","default"],check=True)
+    wait(lambda:readings()[0]["reason"]=="no_usable_exit")
+    assert cli("wan","show")["error"] is None
+    assert flow(4,"udp",42310)=="unreachable" and flow(6,"udp",42310)=="1x"
+    subprocess.run(["ip","route","add","table","18901","default","via","10.9.1.2","dev","wan1","proto","static","metric","21"],check=True)
     loss(1,False)
     loss(2,False)
     wait(lambda:all(x["observation"]["monitor"]["health"]=="healthy" for x in readings()[0]["lines"]))
@@ -69,3 +74,12 @@ def verify(binary, node, flow, procs):
     cli("confirm",str(version))
     wait(lambda:len(readings()[0]["exits"])==2)
     assert {flow(4,"udp",p) for p in range(42400,42432)}=={"1x","2x"}
+    # An externally modified route must survive expiry; the independent nft policy can roll back.
+    alternate=config("failover","B",3)
+    subprocess.run(["ip","-6","route","replace","table","18902","default","via","fd00:2::3","dev","wan2","metric","21"],check=True)
+    wait(lambda:cli("status").get("route_phase")=="conflict")
+    assert "external object" in cli("wan","show")["error"]
+    assert "fd00:2::3" in subprocess.check_output(["ip","-6","route","show","table","18902"],text=True)
+    subprocess.run(["ip","-6","route","replace","table","18902","default","via","fd00:2::2","dev","wan2","proto","static","metric","21"],check=True)
+    cli("route","reconcile")
+    assert cli("status")["confirmed_version"]==version and alternate>version

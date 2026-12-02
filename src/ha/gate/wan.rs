@@ -79,9 +79,9 @@ fn allowed(e: &Value) -> bool {
     if !ct && value == &json!({"&":[key,keep]}) {
         return true;
     }
-    (1..=3).any(|i| {
+    [1, 2, 3, 5, 6].into_iter().any(|i| {
         let mark = (i as u32) << 24;
-        (!ct || i != 3)
+        (!ct || i <= 2)
             && (value == &json!({"|":[key,mark]})
                 || !ct && value == &json!({"|":[{"&":[key,keep|mark]},mark]}))
     })
