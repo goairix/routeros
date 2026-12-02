@@ -148,6 +148,46 @@ def topology(lab, managed=False):
     candidate_probes(lab, managed)
 
 
+def interactive_commit_and_confirm_after_takeover(lab):
+    def shell(node, lines, check=True):
+        return subprocess.run(
+            [CLI, "--state-dir", str(lab.root / node), "shell"],
+            input=lines,
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=check,
+        )
+
+    # 备机可以查询角色，但只有持有任期的主机才能签发草稿。
+    assert json.loads(shell("b", "show ha\n").stdout)["node"] == "B"
+    assert shell("b", "configure\n", check=False).returncode != 0
+    commands = [
+        "set routing static {destination} metric {metric} via {via} dev {dev}".format(
+            **r
+        )
+        for r in (V4, V6)
+    ]
+    client = shell(
+        "a",
+        "\n".join(["configure", *commands, "compare", "commit --confirm-within 30s"]),
+    )
+    assert "待确认版本 42" in client.stdout
+    request = client.stderr.split("request-id ")[1].strip()
+    first = record(lab, "a", request)
+    assert first["phase"] == "pending"
+    candidate_probes(lab, True)
+
+    lab.stop(lab.nodes["a"])
+    promote_b(lab, request)
+    await_state(lab, "b", 42)
+    before = json.loads(shell("b", f"show transaction --request-id {request}\n").stdout)
+    assert before["deadline_ms"] == first["ticket"]["deadline_ms"]
+    confirmed = json.loads(shell("b", "confirm 42\n").stdout)
+    assert confirmed["confirmed_version"] == 42 and confirmed["pending_id"] is None
+    candidate_probes(lab, True)
+
+
 def cancelled_receipt_cannot_reactivate_after_restart(lab):
     with intercept(lab.root / "b" / "peer.sock", binary=True) as capture:
         client = commit(lab, "a", "sealed")

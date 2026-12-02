@@ -430,3 +430,98 @@ fn bootstrap_verifies_owned_routes_in_node_namespace() {
     assert_eq!(image.managed.len(), 1);
     assert_eq!(image.managed[0].destination, "198.51.100.0/24");
 }
+
+/// 两个真实终端在同一版本上编辑。核对内核、未知 JSON 以及无人确认时的自动恢复。
+#[test]
+#[ignore = "requires an isolated Linux network namespace"]
+fn interactive_sessions_preserve_unrelated_config_and_rollback() {
+    if !isolated("interactive_sessions_preserve_unrelated_config_and_rollback") {
+        return;
+    }
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+    };
+
+    let lab = Lab::new();
+    let seed = lab.dir.join("seed.json");
+    fs::write(&seed, r#"{"customer":{"number":18446744073709551617099}}"#).unwrap();
+    lab.cli(&[
+        "commit",
+        "--file",
+        seed.to_str().unwrap(),
+        "--confirm-within",
+        "20s",
+    ]);
+    lab.cli(&["confirm", "1"]);
+    let shell = || {
+        lab.cmd()
+            .arg("shell")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let script = |input: &str| {
+        let mut child = shell();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let v4 = "198.51.100.0/24";
+    let v6 = "2001:db8:9::/64";
+    // compare 的完整输出表明第二个会话已经取得版本 1，此后保持其 stdin 打开。
+    let mut other = shell();
+    writeln!(
+        other.stdin.as_mut().unwrap(),
+        "configure\nset routing static {v4} metric 99 dev wan0\ncompare"
+    )
+    .unwrap();
+    let mut line = String::new();
+    BufReader::new(other.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("metric 99"), "{line}");
+    assert!(ip(&["-4", "route", "show", "exact", v4]).is_empty());
+
+    let change = format!(
+        "configure\nset routing static {v4} metric 42 via 192.0.2.1 dev wan0\nset routing static {v6} metric 42 dev wan0\ncompare\ncommit --confirm-within 20s\n"
+    );
+    let applied = good(script(&change));
+    assert!(
+        applied.contains("待确认版本 2") && !applied.contains("metric 99"),
+        "{applied}"
+    );
+    good(script("confirm 2\n"));
+    assert!(ip(&["-4", "route", "show", "exact", v4]).contains("via 192.0.2.1"));
+    assert!(ip(&["-6", "route", "show", "exact", v6]).contains("metric 42"));
+    other
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"commit --confirm-within 20s\n")
+        .unwrap();
+    let rejected = other.wait_with_output().unwrap();
+    assert!(
+        !rejected.status.success()
+            && String::from_utf8_lossy(&rejected.stderr).contains("stale edit baseline")
+    );
+    assert!(
+        fs::read_to_string(lab.dir.join("state.json"))
+            .unwrap()
+            .contains("18446744073709551617099")
+    );
+
+    let delete =
+        format!("configure\ndelete routing static {v4} metric 42\ncommit --confirm-within 2s\n");
+    assert!(good(script(&delete)).contains("待确认版本 3"));
+    assert!(ip(&["-4", "route", "show", "exact", v4]).is_empty());
+    assert!(ip(&["-6", "route", "show", "exact", v6]).contains("metric 42"));
+    lab.wait(|| ip(&["-4", "route", "show", "exact", v4]).contains("via 192.0.2.1"));
+    assert_eq!(lab.cli(&["status"])["confirmed_version"], 2);
+}

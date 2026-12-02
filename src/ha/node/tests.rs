@@ -359,3 +359,44 @@ fn earliest_boundary_closes_gate_without_early_rollback() {
         Phase::Pending
     );
 }
+
+/// A 再次成为主机时版本可以相同，上一任期的编辑和不同正文的请求重试均须拒绝。
+#[test]
+fn route_draft_binds_original_term_and_request_body() {
+    let mut lab = Lab::new();
+    let n = &mut lab.node;
+    let old: RouteDraft = serde_json::from_value(n.edit_routes().unwrap()).unwrap();
+    let mut role = old.base.role.clone().unwrap();
+    for owner in ["B", "A"] {
+        role =
+            n.io.decide(Command::Handover {
+                previous: role,
+                next: owner.into(),
+            })
+            .unwrap()
+            .role;
+    }
+    let fresh: RouteDraft = serde_json::from_value(n.edit_routes().unwrap()).unwrap();
+    assert_eq!(old.base.version, fresh.base.version);
+    assert_ne!(old.base.role, fresh.base.role);
+    assert!(
+        n.commit("stale", Proposal::Routes(old), 20)
+            .unwrap_err()
+            .to_string()
+            .contains("stale edit baseline")
+    );
+    assert!(n.probe("stale").unwrap().record.is_none());
+    let put = |n: &mut Node<Fake>, draft| n.commit("fresh", Proposal::Routes(draft), 20);
+    assert_eq!(put(n, fresh.clone()).unwrap()["pending_id"], 1);
+    assert_eq!(put(n, fresh.clone()).unwrap()["pending_id"], 1);
+    let mut changed = fresh;
+    changed.routes.push(
+        serde_json::from_value(json!({"destination":"::/0","metric":10,"dev":"wan0"})).unwrap(),
+    );
+    assert!(
+        put(n, changed)
+            .unwrap_err()
+            .to_string()
+            .contains("parameters differ")
+    );
+}
