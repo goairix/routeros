@@ -13,7 +13,7 @@
 | Cisco IOS XR，作为另一种 Cisco 参照 | 在 `router static` 下进入 `address-family ipv4 unicast`，再写目的前缀和下一跳。 | 编辑目标配置后提交。ASR 9000 的 `commit confirmed 120` 可试运行 120 秒，期限内再用 `commit` 确认。 | 候选、提交历史、地址族层级与企业路由的运维习惯吻合。首版仅配置一条静态路由也需维护模式栈。若主要用户是 XR 运维团队，这是优先备选。[IOS XR 配置管理](https://www.cisco.com/c/en/us/td/docs/iosxr/asr9000/general-administration/command/b-general-administration-command-ios-xr-asr9000/m_yr_conf.html) · [IOS XR 静态路由](https://www.cisco.com/c/en/us/td/docs/iosxr/ncs5500/routing/711x/configuration/guide/b-routing-cg-ncs5500-711x/implementing-static-routes.html) |
 | VyOS 1.4 LTS | `set protocols static route 198.51.100.0/24 next-hop 192.0.2.1`。IPv6 使用 `route6`。配置模式中 `run show ip route` 查实际路由。 | `set/delete` 修改工作配置。`commit-confirm 2` 的单位是分钟，期限内用 `confirm` 确认。`save` 保存启动配置。1.4 默认逾期重启至已保存配置，也可配置为在线 reload。 | 一行同时表达动作、配置路径和对象，便于审阅双栈变更及生成差异。代价是命令较长，需要路径补全。本项目已有在线回滚和持久化，采用配置树后仍保留这两项行为。[VyOS 1.4 CLI](https://docs.vyos.io/en/1.4/cli.html) · [VyOS 1.4 静态路由](https://docs.vyos.io/en/1.4/configuration/protocols/static.html) |
 
-**选择理由。** 当前系统一次提交一份配置，适合先编辑、多次比较、一次应用。VyOS 风格可以把终端输入和 JSON 文件映射到同一个服务命令，在两种入口中复用版本、所有权和回滚测试。对于频繁键入长路径的问题，首版建议提供 Tab 补全、`?` 上下文帮助和显示当前模式的提示符。脚本使用完整命令和结构化结果。厂商配置文件导入需要单独定义支持范围。
+**选择理由。** 当前系统一次提交一份配置，适合先编辑、多次比较、一次应用。VyOS 风格可以把终端输入和 JSON 文件映射到同一个服务命令，在两种入口中复用版本、所有权和回滚测试。对于频繁键入长路径的问题，终端提供 Tab 补全、`?` 上下文帮助和当前模式提示符。脚本使用完整命令和结构化结果。厂商配置文件导入需要单独定义支持范围。
 
 ## 在 RouterOS 中编辑双栈静态路由
 
@@ -37,9 +37,13 @@ router(config)> confirm 42
 - **谁能确认。** 管理服务检查草稿基线、角色和待确认版本。新建会话也可在期限内执行 `confirm 42`，换主沿用原期限。确认成功即持久保存。无人确认时在线回滚。两人从同一基线编辑，先提交者生效后，另一份旧草稿提交时应提示重新读取基线并复核差异。
 - **失败怎么查。** 双机模式下，CLI 发送前给出请求标识。备机暂存回执丢失且尚未请求仲裁生效时明确报告失败。仲裁可能已决定而回复丢失时，报告“结果待核实”，可换会话按原请求标识查询。暂存草稿、已生效待确认版本、已确认版本应使用不同的状态文字。[配置复制与限时确认](superpowers/specs/2026-12-01-ha-config-replication-design.md)
 
-在任一模式输入 `?` 可查看命令，输入 `set routing static ?` 可查看路由参数。`discard` 丢弃本会话的草稿并重新读取服务基线。配置模式中有未提交改动时，`exit` 会提示先提交或丢弃。关闭终端会丢弃本地草稿；已提交版本的期限由服务继续执行。通过管道输入多行命令时，第一条出错的命令使进程以失败状态退出。Tab 补全留待后续实现。
+在任一模式输入 `?` 可查看命令，输入 `set routing static ?` 可查看路由参数。`discard` 丢弃本会话的草稿并重新读取服务基线。配置模式中有未提交改动时，`exit` 会提示先提交或丢弃。关闭终端会丢弃本地草稿；已提交版本的期限由服务继续执行。通过管道输入多行命令时，第一条出错的命令使进程以失败状态退出。
+
+在交互终端输入 `configu` 后按 Tab，可补为 `configure`，按回车进入配置模式。输入 `set routing static 2001:db8::/64 metric 50` 和一个空格后按 Tab，会列出 `dev` 和 `via`，由管理员选择。Tab 按当前模式补全命令关键字，前缀、接口、版本和确认时长由管理员填写。Ctrl-C 取消当前输入行，保留该会话先前的草稿。管道中应写完整命令，Tab 可用作参数分隔符。
 
 ## 验收情况
+
+macOS 和 Linux 伪终端用真实按键检查了候选列表、路由路径补全、取消输入及退出时恢复终端设置。[终端按键用例](../tests/cli/completion.py)
 
 单机 Linux 测试用同时打开的两个 shell 检查草稿隔离、旧版本拒绝、未知 JSON 大整数保留和退出后超时回滚。HA 三进程测试用 IPv4 与 IPv6 探针验证主机提交和换任后的转发，并在新主机上用原版本号确认。运维人员可用性试验和 PVE 跨机实测仍待安排。[单机用例](../tests/linux_static_routes.rs) · [双机用例](../tests/ha/cluster_lab.py)
 

@@ -38,7 +38,9 @@ routeros/
 │   │       ├── runtime.rs           # 绑定节点命名空间、门禁和复制通道
 │   │       ├── routes.rs            # 双端预检、本机逐键应用、回读与恢复
 │   │       └── tests.rs             # 协调器故障与重试测试
-│   ├── cli/mod.rs                   # VyOS 风格交互、会话私有草稿与差异展示
+│   ├── cli/
+│   │   ├── mod.rs                   # VyOS 风格交互、会话私有草稿与差异展示
+│   │   └── completion.rs            # 当前模式的命令语法、Tab 候选与上下文帮助
 │   ├── interfaces/                  # [建议] 逻辑出口、地址与链路状态
 │   ├── protocols/                   # [建议] OSPF、BGP 配置与邻居查询
 │   ├── wan/                         # [建议] 双栈线路探测和按连接选路
@@ -97,7 +99,7 @@ flowchart TB
 
 | 边界和建议位置 | 职责、调用方向和实现状态 |
 | --- | --- |
-| 入口 `src/main.rs` 与 `src/cli/mod.rs` | `shell` 管理会话私有草稿，用 `set/delete` 编辑、`compare` 审阅、`?` 查询命令。两种入口共用服务命令，系统写权限属于服务。[CLI 入口](../src/main.rs) |
+| 入口 `src/main.rs` 与 `src/cli/mod.rs` | `shell` 管理会话私有草稿，用 `set/delete` 编辑、`compare` 审阅，用 Tab 补全命令路径、`?` 查看参数语法。两种入口共用服务命令，系统写权限属于服务。[CLI 入口](../src/main.rs) |
 | 服务与配置事务 `src/service.rs`、`src/transaction.rs` | 现有 `Manager` 串行处理配置请求。事务维护已确认版本、待确认版本和截止时间。新增读取编辑基线和有条件提交的服务请求。角色判断、冲突判定与超时回滚均由服务执行，CLI 退出后计时继续。[服务](../src/service.rs) · [版本状态](../src/transaction.rs) |
 | 存储 `src/store.rs` | 已实现目录锁、原子替换及目录同步。集群配置保存可移植的意图。ifindex、MAC、命名空间、安装结果和恢复日志由各节点保存。[本机存储](../src/store.rs) |
 | 静态路由 `src/routes/{mod,linux,recovery}.rs` | 已实现双栈单下一跳静态路由。模型按目的前缀和 metric 等字段校验，Linux 适配器读取各表、写入主表，恢复模块逐项核对和回滚。人工、内核、DHCP、RA 和动态协议安装的路由保留原管理权。[模型](../src/routes/mod.rs) · [Linux 适配](../src/routes/linux.rs) · [恢复](../src/routes/recovery.rs) |
