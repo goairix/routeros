@@ -37,21 +37,30 @@ pub struct RouteDraft {
     pub addresses: Option<crate::interfaces::address::Intent>,
 }
 impl RouteDraft {
-    pub(crate) fn merge(mut self, mut config: Config) -> Result<Config> {
+    pub(crate) fn merge(
+        mut self,
+        mut config: Config,
+        baseline: &[Route],
+    ) -> Result<(Config, Vec<Route>)> {
+        normalize_routes(&mut self.routes)?;
+        if self.addresses.is_none()
+            || self.routes.len() != baseline.len()
+            || self.routes.iter().any(|r| !baseline.contains(r))
+        {
+            config.insert(
+                "routes".into(),
+                serde_json::value::to_raw_value(&self.routes)?,
+            );
+        }
         if let Some(a) = self.addresses {
             config.insert(
                 crate::interfaces::address::KEY.into(),
                 serde_json::value::to_raw_value(&a)?,
             );
         }
-        normalize_routes(&mut self.routes)?;
-        config.insert(
-            "routes".into(),
-            serde_json::value::to_raw_value(&self.routes)?,
-        );
         if serde_json::to_vec(&config)?.len() > super::FRAME_LIMIT {
             return Err(Error::other("edited config exceeds 1 MiB"));
         }
-        Ok(config)
+        Ok((config, self.routes))
     }
 }

@@ -756,8 +756,7 @@ impl<P: Peers> Node<P> {
                     })?;
                     let baseline = ConfigImage::decode(base)?;
                     let addr = draft.addresses.clone().or(baseline.addresses);
-                    let config = draft.merge(baseline.config)?;
-                    let managed = desired(&config, &baseline.managed)?;
+                    let (config, managed) = draft.merge(baseline.config, &baseline.managed)?;
                     if digest(&ConfigImage::encode_with_addresses(
                         &config, &managed, addr,
                     )?) != r.ticket.candidate.digest
@@ -794,22 +793,23 @@ impl<P: Peers> Node<P> {
         }
         let base = lock(&self.replica)?.image(d.confirmed)?.to_vec();
         let baseline = ConfigImage::decode(&base)?;
-        let (config, addresses) = match proposal {
+        let (config, addresses, want) = match proposal {
             Proposal::File(config) => {
                 let addr = if config.contains_key(crate::interfaces::address::KEY) {
                     Some(crate::interfaces::address::Intent::parse(&config)?)
                 } else {
                     baseline.addresses.clone()
                 };
-                (config, addr)
+                let want = desired(&config, &baseline.managed)?;
+                (config, addr, want)
             }
             Proposal::Routes(draft) => {
                 draft.base.check(d.confirmed.version, Some(&d.role))?;
                 let addr = draft.addresses.clone().or(baseline.addresses.clone());
-                (draft.merge(baseline.config.clone())?, addr)
+                let (config, want) = draft.merge(baseline.config.clone(), &baseline.managed)?;
+                (config, addr, want)
             }
         };
-        let want = desired(&config, &baseline.managed)?;
         if let Some(r) = &self.log.routes {
             routes::preflight(r, &baseline.managed, &want)?;
         }

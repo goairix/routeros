@@ -783,7 +783,10 @@ fn address_shell_and_file_share_ownership() {
     if !isolated("address_shell_and_file_share_ownership") {
         return;
     }
-    let lab = Lab::new();
+    let mut lab = Lab::new();
+    lab.stop();
+    fs::write(lab.dir.join("state.json"),r#"{"confirmed":{"id":5,"config":{"routes":"旧版扩展字段","opaque":18446744073709551617891}},"last_id":5,"pending":null}"#).unwrap();
+    lab.start();
     let mut child = lab
         .cmd()
         .arg("shell")
@@ -791,21 +794,26 @@ fn address_shell_and_file_share_ownership() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(b"configure\nset interfaces wan0 address 198.18.0.19/24\ncommit --confirm-within 15s\nconfirm 1\n").unwrap();
+    child.stdin.take().unwrap().write_all(b"configure\nset interfaces wan0 address 198.18.0.19/24\ncommit --confirm-within 15s\nconfirm 6\n").unwrap();
     good(child.wait_with_output().unwrap());
+    let snap = fs::read_to_string(lab.dir.join("state.json")).unwrap();
+    assert!(
+        snap.contains("旧版扩展字段") && snap.contains("18446744073709551617891"),
+        "{snap}"
+    );
     assert!(ip(&["addr", "show", "dev", "wan0"]).contains("198.18.0.19/24"));
     good(
         lab.commit_cmd(json!({"site":"old"}), "15s")
             .output()
             .unwrap(),
     );
-    lab.cli(&["confirm", "2"]);
+    lab.cli(&["confirm", "7"]);
     assert!(ip(&["addr", "show", "dev", "wan0"]).contains("198.18.0.19/24"));
     good(
         lab.commit_cmd(address_config(&[], vec![]), "15s")
             .output()
             .unwrap(),
     );
-    lab.cli(&["confirm", "3"]);
+    lab.cli(&["confirm", "8"]);
     assert!(!ip(&["addr", "show", "dev", "wan0"]).contains("198.18.0.19/24"));
 }

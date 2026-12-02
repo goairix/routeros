@@ -545,6 +545,7 @@ impl Manager {
         now: u64,
         start: Instant,
         explicit_addresses: bool,
+        draft_routes: Option<Vec<crate::routes::Route>>,
     ) -> Result<Reply> {
         let context = match self.acquire_routes() {
             Ok(v) => v,
@@ -564,11 +565,16 @@ impl Manager {
         }
         let owned = records.owned.clone();
         let old = owned.iter().map(|i| i.route.clone()).collect::<Vec<_>>();
-        let routes = match crate::routes::desired(&config, &old) {
-            Ok(r) => r,
-            Err(e) => return Ok(Reply::Err(e.to_string())),
+        let routes = if let Some(routes) = draft_routes {
+            routes
+        } else {
+            let routes = match crate::routes::desired(&config, &old) {
+                Ok(r) => r,
+                Err(e) => return Ok(Reply::Err(e.to_string())),
+            };
+            config.insert("routes".into(), serde_json::value::to_raw_value(&routes)?);
+            routes
         };
-        config.insert("routes".into(), serde_json::value::to_raw_value(&routes)?);
         let (want_addresses, address_state) = if explicit_addresses || records.addresses.is_some() {
             let a = records.addresses.clone().unwrap_or_default();
             let mut inherited = AddressIntent::default();
@@ -697,6 +703,7 @@ impl Manager {
     fn handle(&mut self, req: Request) -> Result<Reply> {
         let now = wall_ms()?;
         self.expire(now)?;
+        let mut draft_routes = None;
         let mut explicit_addresses =
             matches!(&req,Request::Commit{config,..} if config.contains_key(address::KEY));
         let req = match req {
@@ -755,9 +762,21 @@ impl Manager {
                 let config = draft
                     .base
                     .check(self.state.confirmed.id, None)
-                    .and_then(|()| draft.merge(self.state.confirmed.config.clone()));
+                    .and_then(|()| {
+                        let owned = self
+                            .state
+                            .routes
+                            .iter()
+                            .flat_map(|r| &r.owned)
+                            .map(|i| i.route.clone())
+                            .collect::<Vec<_>>();
+                        draft.merge(self.state.confirmed.config.clone(), &owned)
+                    });
                 match config {
-                    Ok(config) => Request::Commit { config, seconds },
+                    Ok((config, routes)) => {
+                        draft_routes = Some(routes);
+                        Request::Commit { config, seconds }
+                    }
                     Err(e) => return Ok(Reply::Err(e.to_string())),
                 }
             }
@@ -845,7 +864,14 @@ impl Manager {
             let Request::Commit { config, seconds } = req else {
                 unreachable!()
             };
-            let result = self.route_commit(config, seconds, now, start, explicit_addresses);
+            let result = self.route_commit(
+                config,
+                seconds,
+                now,
+                start,
+                explicit_addresses,
+                draft_routes,
+            );
             if self.state.routes.is_none() {
                 self.writer = None;
             }
