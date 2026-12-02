@@ -1,3 +1,6 @@
+mod edit;
+pub use edit::{EditBase, RouteDraft};
+
 use crate::routes::{
     Backend, Installed,
     linux::{self, Linux},
@@ -61,6 +64,14 @@ pub enum Request {
     Rejoin {
         node: String,
         expected: crate::ha::authority::Role,
+    },
+    /// 读取同一份已确认配置的版本、角色和受管路由。不会把未受管的历史 JSON 当作路由。
+    EditRoutes,
+    /// 合并草稿前在串行写入者内检查基线。双机请求还须携带用于追查结果的标识。
+    CommitRoutes {
+        draft: RouteDraft,
+        seconds: u64,
+        request: Option<String>,
     },
     /// 查询版本、待确认编号和确认期限。
     Status,
@@ -147,7 +158,10 @@ pub fn call(dir: &Path, req: Request) -> Result<Value> {
 }
 pub(crate) fn call_socket(path: &Path, req: Request) -> Result<Value> {
     let mut stream = UnixStream::connect(path)?;
-    let mutation = matches!(req, Request::HaCommit { .. } | Request::HaConfirm { .. });
+    let mutation = matches!(
+        req,
+        Request::HaCommit { .. } | Request::HaConfirm { .. } | Request::CommitRoutes { .. }
+    );
     send_frame(&mut stream, &req).map_err(|e| response_error(e, mutation))?;
     read_response(&stream, mutation)
 }
@@ -526,6 +540,43 @@ impl Manager {
     fn handle(&mut self, req: Request) -> Result<Reply> {
         let now = wall_ms()?;
         self.expire(now)?;
+        let req = match req {
+            Request::EditRoutes => {
+                let routes = self
+                    .state
+                    .routes
+                    .iter()
+                    .flat_map(|r| r.owned.iter().chain(&r.restore_queue))
+                    .map(|i| i.route.clone())
+                    .collect();
+                return Ok(Reply::Ok(serde_json::to_value(RouteDraft {
+                    base: EditBase {
+                        version: self.state.confirmed.id,
+                        role: None,
+                    },
+                    routes,
+                })?));
+            }
+            Request::CommitRoutes {
+                draft,
+                seconds,
+                request,
+            } => {
+                if request.is_some() {
+                    return Ok(Reply::Err("HA request sent to standalone service".into()));
+                }
+                // 同一轮 handle 内比较基线并走原提交流程，中间没有其他写入者。
+                let config = draft
+                    .base
+                    .check(self.state.confirmed.id, None)
+                    .and_then(|()| draft.merge(self.state.confirmed.config.clone()));
+                match config {
+                    Ok(config) => Request::Commit { config, seconds },
+                    Err(e) => return Ok(Reply::Err(e.to_string())),
+                }
+            }
+            other => other,
+        };
         let journal = self.state.routes.as_ref().and_then(|r| r.journal.as_ref());
         match req {
             Request::Decide(_)
@@ -640,7 +691,9 @@ impl Manager {
         }
         let mut candidate = self.state.clone();
         let update = match req {
-            Request::Status
+            Request::EditRoutes
+            | Request::CommitRoutes { .. }
+            | Request::Status
             | Request::RouteShow
             | Request::Reconcile
             | Request::Promote { .. }

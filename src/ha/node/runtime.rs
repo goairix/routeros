@@ -209,12 +209,22 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
             next.saturating_duration_since(Instant::now()),
             |r| match r {
                 Request::Status => node.status(None),
+                Request::EditRoutes => node.edit_routes(),
+                Request::CommitRoutes {
+                    draft,
+                    seconds,
+                    request,
+                } => node.commit(
+                    &request.ok_or_else(|| err("HA draft requires a request ID"))?,
+                    Proposal::Routes(draft),
+                    seconds,
+                ),
                 Request::Lookup { request } => node.status(Some(&request)),
                 Request::HaCommit {
                     request,
                     config,
                     seconds,
-                } => node.commit(&request, config, seconds),
+                } => node.commit(&request, Proposal::File(config), seconds),
                 Request::HaConfirm { request, id } => node.confirm(&request, id),
                 Request::RouteShow => Ok(Value::Array(routes::inventory(
                     node.log

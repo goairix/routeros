@@ -268,3 +268,31 @@ fn legacy_pending_routes_field_stays_opaque_and_unknown_format_is_preserved() {
     assert!(lab.rejects_start());
     assert_eq!(lab.snapshot(), snap);
 }
+
+/// 使用真实服务验证草稿的基线取自受管记录，过期写入应有明确错误且服务继续可用。
+#[test]
+fn route_editor_rejects_stale_baseline_and_ignores_legacy_routes() {
+    use std::io::{BufRead, BufReader};
+    let mut lab = Lab::new();
+    lab.stop();
+    fs::write(lab.dir.join("state.json"), r#"{"confirmed":{"id":7,"config":{"routes":"legacy","owner":18446744073709551617099}},"pending":null,"last_id":7}"#).unwrap();
+    lab.start();
+    let rpc = |message: Value| {
+        let mut sock = UnixStream::connect(lab.dir.join("control.sock")).unwrap();
+        writeln!(sock, "{message}").unwrap();
+        let mut line = String::new();
+        BufReader::new(sock).read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let baseline = rpc(json!("edit_routes"));
+    assert_eq!(baseline["Ok"]["base"]["version"], 7, "{baseline}");
+    assert_eq!(baseline["Ok"]["routes"], json!([]));
+    lab.commit("20s");
+    lab.ok(&["confirm", "8"]);
+    let refused = rpc(json!({"commit_routes":{"draft":baseline["Ok"],"seconds":20}}));
+    assert!(
+        refused["Err"].as_str().unwrap().contains("stale"),
+        "{refused}"
+    );
+    assert_eq!(lab.ok(&["status"])["confirmed_version"], 8);
+}

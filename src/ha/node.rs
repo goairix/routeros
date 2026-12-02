@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     routes::{desired, linux, recovery::Records},
+    service::{EditBase, RouteDraft},
     store::HaSnapshot,
     transaction::Config,
 };
@@ -129,6 +130,12 @@ impl Bounds {
         })
     }
 }
+/// 文件提交包含整份配置；交互提交只携带打开草稿时的身份和编辑后的路由。
+enum Proposal {
+    File(Config),
+    Routes(RouteDraft),
+}
+
 struct Node<P> {
     name: String,
     io: P,
@@ -676,7 +683,19 @@ impl<P: Peers> Node<P> {
         }
         Ok(self.request_view(id, record, "recorded"))
     }
-    fn commit(&mut self, id: &str, config: Config, seconds: u64) -> Result<Value> {
+    fn edit_routes(&mut self) -> Result<Value> {
+        let d = self.sample()?;
+        self.owner(&d)?;
+        let image = ConfigImage::decode(lock(&self.replica)?.image(d.confirmed)?)?;
+        Ok(serde_json::to_value(RouteDraft {
+            base: EditBase {
+                version: d.confirmed.version,
+                role: Some(d.role),
+            },
+            routes: image.managed,
+        })?)
+    }
+    fn commit(&mut self, id: &str, proposal: Proposal, seconds: u64) -> Result<Value> {
         if !valid_request_id(id) {
             return Err(err("invalid request ID"));
         }
@@ -703,12 +722,32 @@ impl<P: Peers> Node<P> {
             if r.ticket.request != id || r.ticket.seconds != seconds {
                 return Err(err("request parameters differ"));
             }
-            // 重试只比对原候选的配置字段，绝不在新的已确认基线上重新解释缺省 routes。
-            if let Ok(bytes) = lock(&self.replica)?.image(r.ticket.candidate)
-                && serde_json::to_vec(&ConfigImage::decode(bytes)?.config)?
-                    != serde_json::to_vec(&config)?
-            {
-                return Err(err("request parameters differ"));
+            // 草稿只在最初的基线上解释。基线已被清理时仍可查原请求，不能误报重试成功。
+            match proposal {
+                Proposal::Routes(draft) => {
+                    draft
+                        .base
+                        .check(r.ticket.base.version, Some(&r.ticket.origin))?;
+                    let replica = lock(&self.replica)?;
+                    let base = replica.image(r.ticket.base).map_err(|_| {
+                        err("original edit baseline unavailable; query request status")
+                    })?;
+                    let baseline = ConfigImage::decode(base)?;
+                    let config = draft.merge(baseline.config)?;
+                    let managed = desired(&config, &baseline.managed)?;
+                    if digest(&ConfigImage::encode(&config, &managed)?) != r.ticket.candidate.digest
+                    {
+                        return Err(err("request parameters differ"));
+                    }
+                }
+                Proposal::File(config) => {
+                    if let Ok(bytes) = lock(&self.replica)?.image(r.ticket.candidate)
+                        && serde_json::to_vec(&ConfigImage::decode(bytes)?.config)?
+                            != serde_json::to_vec(&config)?
+                    {
+                        return Err(err("request parameters differ"));
+                    }
+                }
             }
             if matches!(r.phase, Phase::Confirmed | Phase::Pending)
                 && self.log.applied == Some(r.ticket.candidate)
@@ -730,6 +769,13 @@ impl<P: Peers> Node<P> {
         }
         let base = lock(&self.replica)?.image(d.confirmed)?.to_vec();
         let baseline = ConfigImage::decode(&base)?;
+        let config = match proposal {
+            Proposal::File(config) => config,
+            Proposal::Routes(draft) => {
+                draft.base.check(d.confirmed.version, Some(&d.role))?;
+                draft.merge(baseline.config)?
+            }
+        };
         let want = desired(&config, &baseline.managed)?;
         if let Some(r) = &self.log.routes {
             routes::preflight(r, &baseline.managed, &want)?;

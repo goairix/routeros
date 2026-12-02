@@ -205,8 +205,11 @@ impl Lab {
         }
     }
     fn commit(&mut self, id: &str, s: u64) -> Result<Value> {
-        self.node
-            .commit(id, serde_json::from_str(r#"{"name":"office"}"#)?, s)
+        self.node.commit(
+            id,
+            Proposal::File(serde_json::from_str(r#"{"name":"office"}"#)?),
+            s,
+        )
     }
 }
 impl Drop for Lab {
