@@ -148,7 +148,7 @@ pub(crate) fn check(
     config: &Config,
     node: &str,
     peer: Option<&str>,
-    records: &super::recovery::Records,
+    records: Option<&crate::routes::recovery::Records>,
 ) -> Result<Value> {
     let intent = Intent::parse(config)?;
     intent.validate(node, peer)?;
@@ -158,7 +158,30 @@ pub(crate) fn check(
         .chain(&intent.vip)
         .cloned()
         .collect::<Vec<_>>();
-    records.prepare(0, &want, &[])?;
+    if let Some(r) = records
+        && (r.context != crate::routes::linux::context()?
+            || !r.restore_queue.is_empty()
+            || r.journal.is_some())
+    {
+        return Err(Error::other(
+            "local routing context or transaction is unresolved",
+        ));
+    }
+    let old = records
+        .iter()
+        .flat_map(|r| &r.owned)
+        .map(|i| i.route.clone())
+        .collect::<Vec<_>>();
+    let routes = crate::routes::desired(config, &old)?;
+    let removed = old
+        .into_iter()
+        .filter(|r| !routes.contains(r))
+        .collect::<Vec<_>>();
+    records
+        .and_then(|r| r.addresses.clone())
+        .unwrap_or_default()
+        .prepare(0, &want, &removed)?
+        .check_routes(&routes)?;
     Ok(
         json!({"node":node,"scope":"local-preflight","node_addresses":intent.node_addresses(node),"virtual":intent.vip}),
     )

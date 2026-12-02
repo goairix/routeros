@@ -103,7 +103,12 @@ fn inspect<'a>(links: &'a [Value], i: &Installed) -> Result<Option<&'a Value>> {
                 || row["valid_life_time"] != u32::MAX
                 || row["preferred_life_time"] != u32::MAX
                 || row.get("label").is_some_and(|v| v != &a.dev)
-                || row["scope"] != "global"
+                || row["scope"]
+                    != match a.cidr.ip {
+                        ip if ip.is_loopback() => "host",
+                        IpAddr::V6(ip) if ip.is_unicast_link_local() => "link",
+                        _ => "global",
+                    }
                 || !row.as_object().is_some_and(|o| {
                     o.keys().all(|k| {
                         matches!(
@@ -161,6 +166,24 @@ fn in_prefix(ip: IpAddr, p: Prefix) -> bool {
 }
 fn prefix_route(a: &Address) -> Result<()> {
     let p = a.cidr;
+    let family = if p.ip.is_ipv4() { "-4" } else { "-6" };
+    let local = rows(&[
+        "-j",
+        family,
+        "route",
+        "show",
+        "table",
+        "local",
+        "exact",
+        &p.ip.to_string(),
+    ])?;
+    if !local.is_empty() {
+        return Err(Error::other(format!(
+            "local host route conflict for {}: {}",
+            p.ip,
+            Value::Array(local)
+        )));
+    }
     if p.len == if p.ip.is_ipv4() { 32 } else { 128 } {
         return Ok(());
     }
@@ -198,12 +221,16 @@ fn safe_removal(
         .ok_or_else(|| Error::other("interface missing"))?;
     let row = inspect(links, i)?.ok_or_else(|| Error::other("owned address missing"))?;
     let mut last = p.ip.is_ipv4();
+    let mut same_prefix_remains = false;
     for other in info(link)? {
         let other_ip = local(other)?;
-        if other_ip == p.ip || removing_ips.contains(&other_ip) || !other_ip.is_ipv4() {
+        if other_ip == p.ip || removing_ips.contains(&other_ip) {
             continue;
         }
-        last = false;
+        same_prefix_remains |= other["prefixlen"] == p.len && in_prefix(other_ip, p);
+        if other_ip.is_ipv4() {
+            last = false;
+        }
         if p.ip.is_ipv4()
             && row["secondary"] != true
             && other["prefixlen"] == p.len
@@ -216,6 +243,16 @@ fn safe_removal(
         }
     }
     let addr = p.ip.to_string();
+    let prefix = format!("{}/{}", network(p), p.len);
+    let broadcast = match network(p) {
+        IpAddr::V4(net) if p.len < 31 => Some(
+            std::net::Ipv4Addr::from(
+                u32::from(net) | u32::MAX.checked_shr(u32::from(p.len)).unwrap_or(0),
+            )
+            .to_string(),
+        ),
+        _ => None,
+    };
     for r in rows(&[
         "-j",
         if p.ip.is_ipv4() { "-4" } else { "-6" },
@@ -224,12 +261,42 @@ fn safe_removal(
         "table",
         "all",
     ])? {
-        if r["protocol"] == "kernel" && r["dev"] == a.dev {
+        // 预检按实际撤销次序模拟；先前已安全撤掉的地址会同时带走自己的内核源路由。
+        if r["protocol"] == "kernel"
+            && r["dev"] == a.dev
+            && (r["prefsrc"]
+                .as_str()
+                .and_then(|v| v.parse::<IpAddr>().ok())
+                .is_some_and(|ip| removing_ips.contains(&ip))
+                || r["table"] == "local"
+                    && r["type"] == "local"
+                    && r["dst"]
+                        .as_str()
+                        .and_then(|v| v.parse::<IpAddr>().ok())
+                        .is_some_and(|ip| removing_ips.contains(&ip)))
+        {
+            continue;
+        }
+        // proto kernel 本身不能证明归属；人工路由也可使用该值。
+        let automatic = if r["table"] == "local" {
+            r["type"] == "local" && r["dst"] == addr
+                || r["type"] == "broadcast"
+                    && r["prefsrc"] == addr
+                    && broadcast.as_deref() == r["dst"].as_str()
+        } else {
+            r.get("table").is_none()
+                && r["dst"] == prefix
+                && r.get("gateway").is_none()
+                && (p.ip.is_ipv6() && r["metric"] == 256
+                    || p.ip.is_ipv4() && r["prefsrc"] == addr && r.get("metric").is_none())
+        };
+        if automatic && r["protocol"] == "kernel" && r["dev"] == a.dev {
             continue;
         }
         let via = r["gateway"].as_str().and_then(|v| v.parse().ok());
         let dependent = r["prefsrc"] == addr
-            || r["dev"] == a.dev && (last || via.is_some_and(|v| in_prefix(v, p)))
+            || r["dev"] == a.dev
+                && (last || !same_prefix_remains && via.is_some_and(|v| in_prefix(v, p)))
             || (last || p.ip.is_ipv4())
                 && (r.get("nhid").is_some()
                     || r["nexthops"]
@@ -321,12 +388,12 @@ impl Records {
             if !desired.contains(i) {
                 let secondary = inspect(&links, i)?.is_some_and(|r| r["secondary"] == true);
                 removing.push((!secondary, i));
-                removing_ips.insert(i.address.cidr.ip);
             }
         }
         removing.sort_by_key(|(primary, _)| *primary);
         for (_, i) in removing {
             safe_removal(&links, i, removing_routes, &removing_ips)?;
+            removing_ips.insert(i.address.cidr.ip);
             changes.push(Change {
                 item: i.clone(),
                 add: false,
@@ -342,6 +409,24 @@ impl Records {
     }
 }
 impl Journal {
+    /// 预判地址安装后产生的直连路由键，避免写入第一步后才发现同批路由冲突。
+    pub fn check_routes(&self, want: &[crate::routes::Route]) -> Result<()> {
+        for c in self.changes.iter().filter(|c| c.add) {
+            let p = c.item.address.cidr;
+            if p.len == if p.ip.is_ipv4() { 32 } else { 128 } {
+                continue;
+            }
+            let prefix = format!("{}/{}", network(p), p.len);
+            if want.iter().any(|r| {
+                r.destination == prefix && r.metric == if p.ip.is_ipv4() { 0 } else { 256 }
+            }) {
+                return Err(Error::other(format!(
+                    "static route conflicts with connected prefix {prefix}"
+                )));
+            }
+        }
+        Ok(())
+    }
     /// 写入前保存意图、写入后保存成功回执。磁盘故障由外层 Result 终止进程。
     pub fn run(
         &mut self,
@@ -362,7 +447,11 @@ impl Journal {
             let dest = if undo { Step::Restored } else { Step::Applied };
             let action = (|| -> Result<bool> {
                 if c.step == dest {
-                    expect(&c.item, add, add && !undo)?;
+                    expect(&c.item, add, false)?;
+                    return Ok(false);
+                }
+                // 管理员已撤下冲突的候选时，空位足以证明撤销完成。
+                if undo && !add && inspect(&super::show(None)?, &c.item)?.is_none() {
                     return Ok(false);
                 }
                 if undo
@@ -414,11 +503,9 @@ impl Journal {
                 Ok(false) => Ok(()),
                 Err(e) => Err(e),
             };
-            if result.is_ok() {
-                self.changes[idx].step = dest;
-            }
             // Applied 先于 DAD 等待持久化，使重复检测失败的地址仍可安全撤销。
             if result.is_ok() {
+                self.changes[idx].step = dest;
                 save(self)?
             }
             let result = result.and_then(|()| {

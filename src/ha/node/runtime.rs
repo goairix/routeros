@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     ha::{bootstrap, wire::Endpoint},
-    service::{self, ArbiterSocket, Request},
+    service::{self, ArbiterSocket, Reply, Request},
 };
 use std::{
     fs,
@@ -224,11 +224,16 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
             let _ = node.tick();
             next = Instant::now() + Duration::from_millis(150);
         }
-        cli.poll_node(
-            next.saturating_duration_since(Instant::now()),
-            (&members.0, &members.1),
-            node.log.routes.as_ref().and_then(|r| r.addresses.clone()),
-            |r| match r {
+        cli.poll_node(next.saturating_duration_since(Instant::now()), |r| {
+            if let Request::AddressCheck { config } = r {
+                return Ok(Reply::AddressPlan(
+                    config,
+                    members.0.clone(),
+                    Some(members.1.clone()),
+                    node.log.routes.clone().map(Box::new),
+                ));
+            }
+            match r {
                 Request::Status => node.status(None),
                 Request::EditRoutes => node.edit_routes(false),
                 Request::EditConfig => node.edit_routes(true),
@@ -267,7 +272,8 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
                 _ => Err(err(
                     "HA node requires an identified configuration operation",
                 )),
-            },
-        )?;
+            }
+            .map(Reply::Ok)
+        })?;
     }
 }

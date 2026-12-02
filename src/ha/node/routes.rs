@@ -169,7 +169,8 @@ pub(super) fn preflight_addresses(r: &Records, want: &[Address], routes: &[Route
     r.addresses
         .clone()
         .unwrap_or_default()
-        .prepare(0, want, &removed)?;
+        .prepare(0, want, &removed)?
+        .check_routes(routes)?;
     Ok(())
 }
 fn address_stage(

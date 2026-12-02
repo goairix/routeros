@@ -737,6 +737,9 @@ fn address_rollback_continues_after_external_change() {
     assert!(actual.contains("198.19.0.7/24"));
     assert!(!actual.contains("198.18.0.7/24"));
     assert_eq!(lab.cli(&["status"])["confirmed_version"], 0);
+    ip(&["addr", "del", "198.19.0.7/24", "dev", "wan0"]);
+    lab.cli(&["route", "reconcile"]);
+    assert!(lab.cli(&["status"])["pending_id"].is_null());
 }
 #[test]
 #[ignore = "requires private Linux network namespaces"]
@@ -816,4 +819,65 @@ fn address_shell_and_file_share_ownership() {
     );
     lab.cli(&["confirm", "8"]);
     assert!(!ip(&["addr", "show", "dev", "wan0"]).contains("198.18.0.19/24"));
+}
+
+#[test]
+#[ignore = "requires private Linux network namespaces"]
+fn address_removal_preserves_independent_routes_and_rebuilt_interface() {
+    if !isolated("address_removal_preserves_independent_routes_and_rebuilt_interface") {
+        return;
+    }
+    let lab = Lab::new();
+    ip(&["link", "add", "extra0", "type", "dummy"]);
+    ip(&["link", "set", "extra0", "up"]);
+    let cfg = json!({"interface_addresses":{"format":1,"nodes":{"local":[{"dev":"extra0","cidr":"198.19.0.1/24"}]},"virtual":[]}});
+    good(lab.commit_cmd(cfg, "15s").output().unwrap());
+    lab.cli(&["confirm", "1"]);
+    ip(&[
+        "route",
+        "add",
+        "203.0.113.0/24",
+        "dev",
+        "extra0",
+        "proto",
+        "kernel",
+    ]);
+    let clear = || {
+        lab.commit_cmd(address_config(&[], vec![]), "15s")
+            .output()
+            .unwrap()
+    };
+    assert!(!clear().status.success());
+    assert!(paths("-4", "203.0.113.0/24").contains("extra0"));
+    ip(&["link", "del", "extra0"]);
+    ip(&["link", "add", "extra0", "type", "dummy"]);
+    ip(&["link", "set", "extra0", "up"]);
+    ip(&["addr", "add", "198.19.0.1/24", "dev", "extra0"]);
+    assert!(!clear().status.success());
+    assert!(ip(&["addr", "show", "dev", "extra0"]).contains("198.19.0.1/24"));
+}
+
+#[test]
+#[ignore = "requires private Linux network namespaces"]
+fn address_clear_multiple_primaries_and_secondary() {
+    if !isolated("address_clear_multiple_primaries_and_secondary") {
+        return;
+    }
+    let lab = Lab::new();
+    ip(&["link", "add", "extra0", "type", "dummy"]);
+    ip(&["link", "set", "extra0", "up"]);
+    let entries: Vec<_> = ["198.18.0.1/24", "198.18.0.2/24", "198.19.0.1/24"]
+        .iter()
+        .map(|c| json!({"dev":"extra0","cidr":c}))
+        .collect();
+    let cfg = json!({"interface_addresses":{"format":1,"nodes":{"local":entries},"virtual":[]}});
+    good(lab.commit_cmd(cfg, "15s").output().unwrap());
+    lab.cli(&["confirm", "1"]);
+    good(
+        lab.commit_cmd(address_config(&[], vec![]), "15s")
+            .output()
+            .unwrap(),
+    );
+    lab.cli(&["confirm", "2"]);
+    assert!(ip(&["-4", "-o", "addr", "show", "dev", "extra0"]).is_empty());
 }

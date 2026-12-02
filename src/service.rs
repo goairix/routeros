@@ -105,12 +105,12 @@ pub enum Request {
 }
 
 #[derive(Serialize, Deserialize)]
-enum Reply {
+pub(crate) enum Reply {
     /// 连接线程继承节点的网络命名空间，独立完成查询以免阻塞确认或超时回滚。
     #[serde(skip)]
     Interfaces(Option<String>),
     #[serde(skip)]
-    AddressPlan(Config, String, Option<String>, addresses::Records),
+    AddressPlan(Config, String, Option<String>, Option<Box<Records>>),
     Inventory(Vec<Installed>),
     Part(String),
     End,
@@ -271,7 +271,7 @@ fn accept_clients(listener: UnixListener, jobs: Sender<Job>, node: Option<String
                             &config,
                             &node,
                             peer.as_deref(),
-                            &records,
+                            records.as_deref(),
                         )
                         .map(Reply::Ok);
                     }
@@ -618,6 +618,9 @@ impl Manager {
                 Ok(j) => j,
                 Err(e) => return Ok(Reply::Err(e.to_string())),
             };
+            if let Err(e) = aj.check_routes(&routes) {
+                return Ok(Reply::Err(e.to_string()));
+            }
             a.journal = Some(aj);
             next.routes.as_mut().unwrap().addresses = Some(a);
         }
@@ -712,11 +715,7 @@ impl Manager {
                     config,
                     "local".into(),
                     None,
-                    self.state
-                        .routes
-                        .as_ref()
-                        .and_then(|r| r.addresses.clone())
-                        .unwrap_or_default(),
+                    self.state.routes.clone().map(Box::new),
                 ));
             }
             Request::EditRoutes | Request::EditConfig => {
@@ -978,23 +977,13 @@ impl ArbiterSocket {
     pub(crate) fn poll_node(
         &self,
         wait: Duration,
-        members: (&str, &str),
-        address_records: Option<addresses::Records>,
-        handle: impl FnOnce(Request) -> Result<Value>,
+        handle: impl FnOnce(Request) -> Result<Reply>,
     ) -> Result<()> {
         match self.0.recv_timeout(wait) {
             Ok((request, response)) => {
                 let reply = match request {
-                    Request::AddressCheck { config } => Reply::AddressPlan(
-                        config,
-                        members.0.into(),
-                        Some(members.1.into()),
-                        address_records.unwrap_or_default(),
-                    ),
                     Request::InterfaceShow { name } => Reply::Interfaces(name),
-                    other => handle(other)
-                        .map(Reply::Ok)
-                        .unwrap_or_else(|e| Reply::Err(e.to_string())),
+                    other => handle(other).unwrap_or_else(|e| Reply::Err(e.to_string())),
                 };
                 let _ = response.send(reply);
                 Ok(())
