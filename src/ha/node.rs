@@ -699,6 +699,12 @@ impl<P: Peers> Node<P> {
         if !valid_request_id(id) {
             return Err(err("invalid request ID"));
         }
+        if matches!(&proposal,Proposal::File(config) if config.contains_key(crate::interfaces::address::KEY))
+        {
+            return Err(err(
+                "interface address writes require the HA address executor",
+            ));
+        }
         if self.log.confirmations.contains_key(id) {
             return Err(err("request parameters differ"));
         }

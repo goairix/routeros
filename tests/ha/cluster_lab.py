@@ -148,6 +148,26 @@ def topology(lab, managed=False):
     candidate_probes(lab, managed)
 
 
+def address_plan_selects_node_and_virtual(lab):
+    path = lab.root / "addresses.json"
+    rows = {
+        node.upper(): [{"dev": "eth1", "cidr": f"192.0.2.{host}/24"}]
+        for node, host in (("a", 10), ("b", 11))
+    }
+    vip = [{"dev": "eth1", "cidr": "192.0.2.1/24"}]
+    path.write_text(
+        json.dumps(
+            {"interface_addresses": {"format": 1, "nodes": rows, "virtual": vip}}
+        )
+    )
+    args = ["interface", "address", "check", "--file", str(path)]
+    for n in ("a", "b"):
+        view = json.loads(lab.call(n, *args).stdout)
+        assert view["node"] == n.upper() and view["node_addresses"] == rows[n.upper()]
+        assert view["virtual"] == vip
+    assert lab.cli(*args, check=False).returncode != 0
+
+
 def interface_inventory_is_node_local(lab):
     # 两个节点有同名出口和地址，以各自的 MAC 区分接口归属。
     for n, num in (("a", 1), ("b", 2)):

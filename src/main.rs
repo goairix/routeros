@@ -9,7 +9,7 @@ use std::{
     process::ExitCode,
 };
 
-const USAGE: &str = "routeros --state-dir DIR {serve | shell | ha init --config FILE | ha arbiter | ha promote --node ID | ha rejoin --node ID | status [--request-id ID] | interface show [NAME] | route show | route reconcile | confirm ID [--request-id ID] | commit --file PATH --confirm-within 30s [--request-id ID]}";
+const USAGE: &str = "routeros --state-dir DIR {serve | shell | ha init --config FILE | ha arbiter | ha promote --node ID | ha rejoin --node ID | status [--request-id ID] | interface show [NAME] | interface address check --file FILE | route show | route reconcile | confirm ID [--request-id ID] | commit --file PATH --confirm-within 30s [--request-id ID]}";
 
 /// serve 在本进程管理配置；其他子命令读入参数并联系同一状态目录的服务。
 fn run() -> Result<()> {
@@ -65,6 +65,13 @@ fn run() -> Result<()> {
         (Some("shell"), []) => return cli::shell(dir),
         (Some("serve"), []) => return service::serve(dir),
         (Some("status"), []) => Request::Status,
+        (Some("interface"), [address, check, flag, path])
+            if address == "address" && check == "check" && flag == "--file" =>
+        {
+            Request::AddressCheck {
+                config: read_config(Path::new(path))?,
+            }
+        }
         (Some("interface"), [action]) if action == "show" => Request::InterfaceShow { name: None },
         (Some("interface"), [action, name]) if action == "show" => Request::InterfaceShow {
             name: Some(
@@ -85,15 +92,8 @@ fn run() -> Result<()> {
             if file == "--file" && window == "--confirm-within" =>
         {
             let seconds = parse_seconds(seconds.to_str().unwrap_or_default())?;
-            let mut buf = Vec::new();
-            File::open(path)?
-                .take((FRAME_LIMIT + 1) as u64)
-                .read_to_end(&mut buf)?;
-            if buf.len() > FRAME_LIMIT {
-                return Err(Error::other("config exceeds 1 MiB"));
-            }
             Request::Commit {
-                config: serde_json::from_slice(&buf)?,
+                config: read_config(Path::new(path))?,
                 seconds,
             }
         }
@@ -101,6 +101,18 @@ fn run() -> Result<()> {
     };
     println!("{}", call_cli(dir, req, explicit)?);
     Ok(())
+}
+
+/// 文件预检与提交遵守同一容量及 JSON 解析约定。
+fn read_config(path: &Path) -> Result<routeros::transaction::Config> {
+    let mut buf = Vec::new();
+    File::open(path)?
+        .take((FRAME_LIMIT + 1) as u64)
+        .read_to_end(&mut buf)?;
+    if buf.len() > FRAME_LIMIT {
+        return Err(Error::other("config exceeds 1 MiB"));
+    }
+    Ok(serde_json::from_slice(&buf)?)
 }
 
 /// 文件提交和交互提交都要求显式给出以秒为单位的正数期限。

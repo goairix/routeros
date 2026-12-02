@@ -2,6 +2,8 @@
 //! 结果采用 iproute2 的 JSON 行格式，保留无地址接口、运行状态、链路标志及每个地址的前缀长度。
 //! 查询无需路由所有权记录，由管理连接线程执行。
 
+pub mod address;
+
 use crate::iproute2;
 use serde_json::Value;
 use std::io::Result;

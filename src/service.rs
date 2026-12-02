@@ -73,6 +73,10 @@ pub enum Request {
         seconds: u64,
         request: Option<String>,
     },
+    /// 在当前节点只读预检地址候选。
+    AddressCheck {
+        config: Config,
+    },
     /// 查询版本、待确认编号和确认期限。
     Status,
     /// 查看本机接口和双栈地址；name 缺省时枚举全部接口。
@@ -99,6 +103,8 @@ enum Reply {
     /// 连接线程继承节点的网络命名空间，独立完成查询以免阻塞确认或超时回滚。
     #[serde(skip)]
     Interfaces(Option<String>),
+    #[serde(skip)]
+    AddressPlan(Config, String, Option<String>),
     Inventory(Vec<Installed>),
     Part(String),
     End,
@@ -251,6 +257,10 @@ fn accept_clients(listener: UnixListener, jobs: Sender<Job>, node: Option<String
                 let (tx, rx) = mpsc::channel();
                 jobs.send((req, tx)).map_err(Error::other)?;
                 let rows = match rx.recv().map_err(Error::other)? {
+                    Reply::AddressPlan(config, node, peer) => {
+                        return crate::interfaces::address::check(&config, &node, peer.as_deref())
+                            .map(Reply::Ok);
+                    }
                     Reply::Interfaces(name) => crate::interfaces::show(name.as_deref())?,
                     Reply::Inventory(owned) => linux::show(&owned)?,
                     other => return Ok(other),
@@ -546,6 +556,16 @@ impl Manager {
         let now = wall_ms()?;
         self.expire(now)?;
         let req = match req {
+            Request::Commit { ref config, .. }
+                if config.contains_key(crate::interfaces::address::KEY) =>
+            {
+                return Ok(Reply::Err(
+                    "interface address writes require the address executor".into(),
+                ));
+            }
+            Request::AddressCheck { config } => {
+                return Ok(Reply::AddressPlan(config, "local".into(), None));
+            }
             Request::EditRoutes => {
                 let routes = self
                     .state
@@ -700,6 +720,7 @@ impl Manager {
             Request::EditRoutes
             | Request::CommitRoutes { .. }
             | Request::Status
+            | Request::AddressCheck { .. }
             | Request::InterfaceShow { .. }
             | Request::RouteShow
             | Request::Reconcile
@@ -761,11 +782,15 @@ impl ArbiterSocket {
     pub(crate) fn poll_node(
         &self,
         wait: Duration,
+        members: (&str, &str),
         handle: impl FnOnce(Request) -> Result<Value>,
     ) -> Result<()> {
         match self.0.recv_timeout(wait) {
             Ok((request, response)) => {
                 let reply = match request {
+                    Request::AddressCheck { config } => {
+                        Reply::AddressPlan(config, members.0.into(), Some(members.1.into()))
+                    }
                     Request::InterfaceShow { name } => Reply::Interfaces(name),
                     other => handle(other)
                         .map(Reply::Ok)

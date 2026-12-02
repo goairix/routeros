@@ -198,6 +198,7 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
         node.io.namespace.clone(),
         replica.clone(),
     )?;
+    let members = (node.name.clone(), lock(&replica)?.peer().to_owned());
     let cli = ArbiterSocket::bind(dir, lock(&replica)?.store())?;
     let mut next = Instant::now();
     loop {
@@ -207,6 +208,7 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
         }
         cli.poll_node(
             next.saturating_duration_since(Instant::now()),
+            (&members.0, &members.1),
             |r| match r {
                 Request::Status => node.status(None),
                 Request::EditRoutes => node.edit_routes(),

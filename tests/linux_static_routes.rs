@@ -609,3 +609,33 @@ fn interface_inventory_tracks_local_links_and_addresses() {
     );
     assert_eq!(lab.cli(&["status"]), before);
 }
+
+#[test]
+#[ignore = "requires an isolated Linux network namespace"]
+fn address_plan_checks_live_ownership_without_writing() {
+    if !isolated("address_plan_checks_live_ownership_without_writing") {
+        return;
+    }
+    let lab = Lab::new();
+    let file = lab.dir.join("addresses.json");
+    let check = |cidr: &str, dev: &str| {
+        fs::write(&file,json!({"interface_addresses":{"format":1,"nodes":{"local":[{"dev":dev,"cidr":cidr}]},"virtual":[]}}).to_string()).unwrap();
+        lab.cmd()
+            .args(["interface", "address", "check", "--file"])
+            .arg(&file)
+            .output()
+            .unwrap()
+    };
+    let result: Value = serde_json::from_str(&good(check("2001:0db8:8::10/64", "wan0"))).unwrap();
+    assert_eq!(result["node"], "local");
+    assert_eq!(result["node_addresses"][0]["cidr"], "2001:db8:8::10/64");
+    assert!(!ip(&["-6", "addr", "show", "dev", "wan0"]).contains("2001:db8:8::10"));
+    for (cidr, dev) in [
+        ("192.0.2.5/32", "wan0"),
+        ("192.0.2.66/24", "missing0"),
+        ("192.0.2.11/33", "wan0"),
+    ] {
+        assert!(!check(cidr, dev).status.success(), "{cidr}");
+    }
+    assert_eq!(lab.cli(&["status"])["confirmed_version"], 0);
+}

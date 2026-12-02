@@ -167,6 +167,9 @@ impl Replica {
         }
         Ok(())
     }
+    pub(super) fn peer(&self) -> &str {
+        &self.state.peer
+    }
     pub(super) fn store(&mut self) -> &mut Store {
         &mut self.store
     }
