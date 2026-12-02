@@ -278,7 +278,8 @@ pub(crate) fn bgp_view(
         .as_ref()
         .and_then(|i| i.neighbors.iter().find(|n| n.address == peer))
         .ok_or_else(|| Error::other("unknown managed BGP neighbor"))?;
-    let mut v = bgp::frr::read_peer(&p.binding, peer)?;
+    let mut v = bgp::frr::read_peer(&p.binding, peer)
+        .map_err(|e| Error::other(format!("BGP neighbor {peer} at version {version}: {e}")))?;
     v["version"] = serde_json::json!(version);
     v["configured"] = serde_json::json!(neighbor);
     match p.verify(t) {
