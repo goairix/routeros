@@ -465,9 +465,9 @@ def interrupted(root, stack):
     # 对端始终离线，正确应用的本机配置仍可确认。
 
 
-def interior(root, stack):
+def interior(root, stack, wan=False):
     """以真正通过 OSPF 学到的企业前缀验证 bgpd 与 zebra 两个地址族的来源判定。"""
-    c, a, _ = setup(root, stack)
+    c, a, b = setup(root, stack)
     inside = Router(root, "inside", stack)
     c.ip("link", "del", "lan0")
     c.ip("link", "add", "lan0", "type", "veth", "peer", "name", "lan1")
@@ -535,6 +535,9 @@ def interior(root, stack):
                 )[0]["addr_info"]
             )
         )
+    if wan:
+        from wan_routes import prepare, check
+        finish=prepare(root,stack,c,a,b,inside,cfg,Router,run,bgp)
     c.serve()
     version = json.loads(c.commit(cfg, 30).stdout)["pending_id"]
     c.cli("confirm", str(version))
@@ -554,9 +557,15 @@ def interior(root, stack):
             )
             raise
         wait(lambda: learned(a, p, h), 30)
+    if wan:
+        check(c,a,b,inside,prefixes,finish,wait,learned,events,run)
     inside.ip("link", "set", "service0", "down")
     for p, h in zip(prefixes, hosts(1, 1)):
         wait(lambda: not learned(a, p, h), 45)
+
+
+def wan_interior(root,stack):
+    interior(root,stack,wan=True)
 
 
 if __name__ == "__main__":

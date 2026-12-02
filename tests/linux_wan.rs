@@ -119,3 +119,43 @@ fn wan_transaction() {
             .success()
     );
 }
+
+#[test]
+#[ignore = "requires isolated Linux namespaces, nftables and conntrackd"]
+fn wan_stateful_handoff() {
+    assert!(
+        Command::new("unshare")
+            .args([
+                "--mount",
+                "--net",
+                "--propagation",
+                "private",
+                "python3",
+                "-B",
+                "tests/wan/handoff.py"
+            ])
+            .arg(env!("CARGO_BIN_EXE_routeros"))
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+#[ignore = "requires Linux namespaces and FRR 8.4.4"]
+fn wan_dynamic_routes() {
+    assert!(
+        Command::new("unshare")
+            .args([
+                "--net",
+                "python3",
+                "-B",
+                "tests/bgp/lab.py",
+                "wan_interior",
+                env!("CARGO_BIN_EXE_routeros")
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
