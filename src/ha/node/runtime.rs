@@ -316,7 +316,14 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
                 Request::EditRoutes => node.edit_routes(false, false, false, false),
                 Request::EditConfig => node.edit_routes(true, false, false, false),
                 Request::EditAll => node.edit_routes(true, true, false, false),
-                Request::WanShow => Ok(node.wan_runtime.view()),
+                Request::WanShow => {
+                    let mut v = node
+                        .wan_runtime
+                        .view(node.log.routes.as_ref().and_then(|r| r.wan.as_ref()));
+                    v["error"] = json!(node.fault.as_ref().or(node.last_error.as_ref()));
+                    v["version"] = json!(node.log.applied.map(|id| id.version));
+                    Ok(v)
+                }
                 Request::EditWan => node.edit_routes(true, true, true, true),
                 Request::EditProtocols => node.edit_routes(true, true, true, false),
                 Request::BgpShow { .. } => unreachable!(),

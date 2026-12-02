@@ -610,6 +610,9 @@ impl Manager {
             let records = self.state.routes.as_mut().unwrap();
             if let Some(w) = &mut records.wan {
                 w.pending = None;
+                if w.released() {
+                    records.wan = None;
+                }
             }
             if let Some(b) = &mut records.bgp {
                 b.pending = None;
@@ -706,7 +709,7 @@ impl Manager {
             Some(v) => v,
             None => return Ok(Reply::Err("version overflow".into())),
         };
-        if let Err(e) = wan::prepare(records, &config, version, explicit_wan) {
+        if let Err(e) = wan::prepare(records, &config, version, explicit_wan, &want_addresses) {
             return Ok(Reply::Err(e.to_string()));
         }
         if let Err(e) = protocols::prepare(
@@ -853,7 +856,9 @@ impl Manager {
             matches!(&req,Request::Commit{config,..} if config.contains_key(address::KEY));
         let req = match req {
             Request::WanShow => {
-                let mut v = self.wan_runtime.view();
+                let mut v = self
+                    .wan_runtime
+                    .view(self.state.routes.as_ref().and_then(|r| r.wan.as_ref()));
                 v["error"] = json!(self.wan_error);
                 v["version"] = json!(self.state.active().id);
                 return Ok(Reply::Ok(v));
@@ -1178,6 +1183,9 @@ impl Manager {
                 && let Some((_, p)) = w.pending.take()
             {
                 w.confirmed = p;
+                if w.released() {
+                    r.wan = None;
+                }
             }
             if let Some(a) = &mut r.addresses
                 && let Some(aj) = a.journal.take()
@@ -1303,7 +1311,7 @@ pub fn serve(dir: &Path) -> Result<()> {
             .routes
             .as_ref()
             .and_then(|r| r.wan.as_ref())
-            .is_some_and(|w| w.target().is_some() || w.writing.is_some())
+            .is_some_and(|w| w.target().is_some() || w.writing.is_some() || w.installed.draining)
             && manager.route_error.is_none();
         let wan_active = wan_active
             && manager

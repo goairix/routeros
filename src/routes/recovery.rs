@@ -37,6 +37,9 @@ impl Records {
             }
             Ok(())
         }
+        if let Some(w) = &self.wan {
+            w.validate()?;
+        }
         if let Some(p) = &self.bgp {
             p.validate()?;
         }

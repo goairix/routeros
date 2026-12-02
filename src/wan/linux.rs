@@ -53,7 +53,10 @@ impl Plane {
         plane.validate()?;
         Ok(plane)
     }
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
+        if self.draining && self.exits.iter().flatten().any(|&on| on) {
+            return Err(invalid("draining plane still selects new connections"));
+        }
         if let Some(n) = &self.node {
             let cfg = super::WanConfig {
                 nodes: vec![n.clone()],
@@ -404,6 +407,9 @@ fn audit_marks() -> Result<()> {
 pub fn verify(plane: &Plane) -> Result<()> {
     plane.validate()?;
     audit_marks()?;
+    if plane.node.is_none() && (slot_in_use(0)? || slot_in_use(1)?) {
+        return Err(invalid("WAN mark already used by external connections"));
+    }
     if current()? != expected(plane)?
         || observe()?
             != entries(plane)
@@ -418,8 +424,8 @@ pub fn verify(plane: &Plane) -> Result<()> {
     Ok(())
 }
 
-/// 首次提交要求完整前态吻合。日志重放只接受前态、后态或已登记替换的中间空档。
-pub fn transition(before: &Plane, after: &Plane, replay: bool) -> Result<()> {
+/// 常规提交要求完整前态吻合；部分写入的补偿由 restore 单独处理。
+pub fn transition(before: &Plane, after: &Plane) -> Result<()> {
     before.validate()?;
     after.validate()?;
     if before.node.is_none() && after.node.is_none() {
@@ -431,20 +437,18 @@ pub fn transition(before: &Plane, after: &Plane, replay: bool) -> Result<()> {
     let old_table = expected(before)?;
     let new_table = expected(after)?;
     let table = current()?;
-    if table != old_table && !(replay && table == new_table) {
+    if table != old_table {
         return Err(invalid("conflict in nft table routeros_wan"));
     }
     let mut seen = observe()?;
     // 验证保留区内所有对象，包括两个目标都没有声明的现场条目。
     for (key, row) in &seen {
-        if !old.get(key).is_some_and(|e| e.row == *row)
-            && !(replay && new.get(key).is_some_and(|e| e.row == *row))
-        {
+        if old.get(key).is_none_or(|e| e.row != *row) {
             return Err(invalid(&format!("external object at {key:?}: {row}")));
         }
     }
-    for (key, entry) in &old {
-        if !seen.contains_key(key) && (!replay || new.get(key) == Some(entry)) {
+    for key in old.keys() {
+        if !seen.contains_key(key) {
             return Err(invalid(&format!("owned object missing at {key:?}")));
         }
     }
@@ -555,6 +559,7 @@ pub fn slot_in_use(slot: usize) -> Result<bool> {
 }
 
 /// 运行时按线路检查实际默认路由。接口掉线或内核撤路不会使其他线路的探测失效。
+#[cfg(target_os = "linux")]
 pub(crate) fn available_paths(plane: &Plane) -> Result<[[bool; 2]; 2]> {
     let installed = entries(plane);
     let mut availability = [[false; 2]; 2];
@@ -580,22 +585,7 @@ pub(crate) fn available_paths(plane: &Plane) -> Result<[[bool; 2]; 2]> {
 
 /// 线路健康变化只可替换分类器。已退出选择的线路可以缺路，但任何外部对象仍须保留。
 pub(crate) fn update_selection(before: &Plane, after: &Plane, apply: bool) -> Result<()> {
-    let mut want = entries(after);
-    let seen = observe()?;
-    for (f, exits) in after.exits.iter().enumerate() {
-        for (i, enabled) in exits.iter().enumerate() {
-            let key = Key::Route(f, TABLE + i as u32);
-            if !enabled && !seen.contains_key(&key) {
-                want.remove(&key);
-            }
-        }
-    }
-    if seen != want.into_iter().map(|(k, v)| (k, v.row)).collect()
-        || current()? != expected(before)?
-    {
-        return Err(invalid("WAN selection conflicts with kernel ownership"));
-    }
-    audit_marks()?;
+    verify_paths(before, after.exits)?;
     if apply {
         run(
             &["/usr/sbin/nft", "-f", "-"],
@@ -606,4 +596,23 @@ pub(crate) fn update_selection(before: &Plane, after: &Plane, apply: bool) -> Re
         }
     }
     Ok(())
+}
+
+/// 允许指定线路的默认路由因链路故障消失，终止查找规则、分类器和其余受管对象仍须吻合。
+pub(crate) fn verify_paths(plane: &Plane, required: [[bool; 2]; 2]) -> Result<()> {
+    let mut want = entries(plane);
+    let seen = observe()?;
+    for (f, exits) in required.iter().enumerate() {
+        for (i, enabled) in exits.iter().enumerate() {
+            let key = Key::Route(f, TABLE + i as u32);
+            if !enabled && !seen.contains_key(&key) {
+                want.remove(&key);
+            }
+        }
+    }
+    if seen != want.into_iter().map(|(k, v)| (k, v.row)).collect() || current()? != expected(plane)?
+    {
+        return Err(invalid("WAN selection conflicts with kernel ownership"));
+    }
+    audit_marks()
 }

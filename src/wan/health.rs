@@ -1,6 +1,9 @@
 //! 每个线路和地址族各自持有一个状态机。只有当前配置的完整探测轮次可推进状态。
 use serde::Serialize;
 
+/// 探测和已撤销策略的连接排空检查间隔。
+pub const INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Health {

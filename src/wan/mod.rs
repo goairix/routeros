@@ -1,5 +1,7 @@
 //! 多 WAN 配置意图。逻辑线路名在节点间共享，接口、源地址和下一跳由各节点分别声明。
 //! 文件提交显式解析此信封，回放旧快照时只能依据独立的受管回执取得写入权。
+//! probe 和 health 生成各线路的本地观测，runtime 选择新连接的出口；
+//! recovery 持久化写前、写后状态，linux 校验和更新本节点的 nftables 及策略路由。
 use crate::{interfaces::address::validate_device, transaction::Config};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -37,6 +39,7 @@ pub struct Line {
     pub ipv6: Option<Path>,
 }
 
+/// 节点本地的企业入口和两条运营商线路，线路名排序决定连接标记的含义。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
@@ -109,6 +112,51 @@ impl Path {
 }
 
 impl WanConfig {
+    /// 在写入版本前核对本机接口和探测源。允许同一事务即将添加的地址。
+    pub(crate) fn check_bindings(
+        &self,
+        member: &str,
+        planned: &[crate::interfaces::address::Address],
+        owned: Option<&crate::interfaces::recovery::Records>,
+    ) -> Result<()> {
+        let n = self
+            .nodes
+            .iter()
+            .find(|n| n.name == member)
+            .ok_or_else(|| invalid("WAN node binding missing"))?;
+        let links = crate::interfaces::show(None)?;
+        for dev in &n.ingress {
+            if !links.iter().any(|l| l["ifname"].as_str() == Some(dev)) {
+                return Err(invalid(&format!("missing WAN ingress {dev}")));
+            }
+        }
+        for path in n.lines.iter().flat_map(|l| [&l.ipv4, &l.ipv6]).flatten() {
+            let link = links
+                .iter()
+                .find(|l| l["ifname"] == path.dev)
+                .ok_or_else(|| invalid(&format!("missing WAN interface {}", path.dev)))?;
+            let assigned = link["addr_info"].as_array().into_iter().flatten().any(|a| {
+                a["local"].as_str().and_then(|s| s.parse::<IpAddr>().ok()) == Some(path.source)
+            });
+            let previously_owned = owned.is_some_and(|r| {
+                r.owned
+                    .iter()
+                    .any(|i| i.address.dev == path.dev && i.address.cidr.ip == path.source)
+            });
+            if (!assigned || previously_owned)
+                && !planned
+                    .iter()
+                    .any(|a| a.dev == path.dev && a.cidr.ip == path.source)
+            {
+                return Err(invalid(&format!(
+                    "WAN probe source missing on member {member}: {} on {}",
+                    path.source, path.dev
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// 完整替换要求两端声明相同的逻辑线路和地址族，防止切换后解释错出口。
     pub fn validate(&self, members: &[&str]) -> Result<()> {
         let names: BTreeSet<_> = self.nodes.iter().map(|n| n.name.as_str()).collect();

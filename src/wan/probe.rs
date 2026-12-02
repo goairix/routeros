@@ -9,8 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// 每秒启动一轮，余下的 200 毫秒留给状态发布与调度。
-pub const INTERVAL: Duration = Duration::from_secs(1);
+/// 单调时钟截止时间，迟到的数据不计入本轮。
 pub const DEADLINE: Duration = Duration::from_millis(800);
 
 /// Linux ping socket 的端口是内核分配的 ICMP 标识。每个目标使用独立的已连接 socket。
@@ -30,8 +29,22 @@ fn checked(code: libc::c_int) -> Result<()> {
     }
 }
 
+/// 远端目标不可达只影响该槽位；本机 socket、设备和源地址错误仍使整轮失败。
+fn target_unreachable(e: &Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ECONNREFUSED | libc::EHOSTUNREACH | libc::ENETUNREACH)
+    )
+}
+
 impl Echo {
-    fn open(path: &Path, target: IpAddr, token: [u8; 16], seq: [u8; 2], mark: u32) -> Result<Self> {
+    fn open(
+        path: &Path,
+        target: IpAddr,
+        token: [u8; 16],
+        seq: [u8; 2],
+        mark: u32,
+    ) -> Result<Option<Self>> {
         let dev = CString::new(path.dev.as_str())?;
         let v4 = target.is_ipv4();
         let af = if v4 { libc::AF_INET } else { libc::AF_INET6 };
@@ -114,21 +127,33 @@ impl Echo {
         if let SocketAddr::V6(addr) = &mut dest {
             addr.set_scope_id(idx)
         }
-        socket.connect(dest)?;
+        if let Err(e) = socket.connect(dest) {
+            return if target_unreachable(&e) {
+                Ok(None)
+            } else {
+                Err(e)
+            };
+        }
         let ident = socket.local_addr()?.port().to_be_bytes();
         let mut request = [0u8; 24];
         request[0] = if v4 { 8 } else { 128 };
         request[4..6].copy_from_slice(&ident);
         request[6..8].copy_from_slice(&seq);
         request[8..].copy_from_slice(&token);
-        socket.send(&request)?;
-        Ok(Self {
+        if let Err(e) = socket.send(&request) {
+            return if target_unreachable(&e) {
+                Ok(None)
+            } else {
+                Err(e)
+            };
+        }
+        Ok(Some(Self {
             socket,
             token,
             family_v4: v4,
             seq,
             ident,
-        })
+        }))
     }
 
     fn answered(&self) -> Result<bool> {
@@ -147,14 +172,7 @@ impl Echo {
                 }
                 Ok(_) => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e)
-                    if matches!(
-                        e.raw_os_error(),
-                        Some(libc::ECONNREFUSED | libc::EHOSTUNREACH | libc::ENETUNREACH)
-                    ) =>
-                {
-                    break;
-                }
+                Err(e) if target_unreachable(&e) => break,
                 Err(e) => return Err(e),
             }
         }
@@ -165,7 +183,7 @@ impl Echo {
 /// 轮次唯一标识随请求回显，避免同一五元组复用后接受前一轮的数据。
 pub struct Round {
     pub(crate) number: u64,
-    sockets: Vec<Echo>,
+    sockets: Vec<Option<Echo>>,
     replies: [bool; 3],
     deadline: Instant,
 }
@@ -202,7 +220,7 @@ impl Round {
     pub fn poll(&mut self, now: Instant) -> Result<Option<[bool; 3]>> {
         if now < self.deadline {
             for (socket, reply) in self.sockets.iter().zip(&mut self.replies) {
-                if !*reply {
+                if !*reply && let Some(socket) = socket {
                     *reply = socket.answered()?;
                 }
             }

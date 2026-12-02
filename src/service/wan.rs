@@ -7,13 +7,14 @@ pub(super) fn prepare(
     config: &Config,
     version: u64,
     explicit: bool,
+    addresses: &[crate::interfaces::address::Address],
 ) -> Result<()> {
     let edit = if explicit {
         crate::wan::edit(config, &["local"])?
     } else {
         Edit::Inherit
     };
-    if edit == Edit::Inherit && records.wan.is_none() {
+    if !matches!(edit, Edit::Replace(_)) && records.wan.is_none() {
         return Ok(());
     }
     let w = records.wan.get_or_insert_with(WanRecords::default);
@@ -23,6 +24,9 @@ pub(super) fn prepare(
         Edit::Replace(p) => Some(p),
         Edit::Inherit => w.confirmed.clone(),
     };
+    if let Some(p) = &policy {
+        p.check_bindings("local", addresses, records.addresses.as_ref())?;
+    }
     w.pending = Some((version, policy));
     Ok(())
 }
@@ -43,7 +47,7 @@ impl Manager {
             &mut self.wan_runtime,
             rollback,
             |next| {
-                self.state.routes.as_mut().unwrap().wan = Some(next.clone());
+                self.state.routes.as_mut().unwrap().wan = (!next.released()).then(|| next.clone());
                 self.store.save(&self.state).map_err(|e| {
                     self.storage_uncertain = true;
                     e.into_io()

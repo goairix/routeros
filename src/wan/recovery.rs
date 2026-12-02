@@ -20,6 +20,33 @@ pub struct Records {
     restoring: bool,
 }
 impl Records {
+    /// 磁盘回执是恢复写内核的依据，读取后先核对策略、路径及写入方向。
+    pub(crate) fn validate(&self) -> Result<()> {
+        for p in self
+            .confirmed
+            .iter()
+            .chain(self.pending.iter().filter_map(|(_, p)| p.as_ref()))
+        {
+            let members: Vec<_> = p.nodes.iter().map(|n| n.name.as_str()).collect();
+            p.validate(&members)?;
+        }
+        self.installed.validate()?;
+        if let Some(next) = &self.writing {
+            next.validate()?;
+        } else if self.restoring {
+            return Err(Error::other("WAN restore missing write intent"));
+        }
+        Ok(())
+    }
+
+    /// 策略、待确认意图和最后一条依赖路径均已释放后，可丢弃本地所有权回执。
+    pub(crate) fn released(&self) -> bool {
+        self.confirmed.is_none()
+            && self.pending.is_none()
+            && self.writing.is_none()
+            && self.installed.node.is_none()
+    }
+
     pub fn target(&self) -> Option<&WanConfig> {
         self.pending
             .as_ref()
@@ -51,10 +78,7 @@ impl Records {
             self.writing = None;
             save(self)?;
         }
-        let mut next = rt.desired(policy, node, &self.installed)?;
-        if next.draining && !(0..2).any(|i| linux::slot_in_use(i).unwrap_or(true)) {
-            next = Plane::default();
-        }
+        let next = rt.desired(policy, node, &self.installed)?;
         if next == self.installed {
             if rollback {
                 self.verify()?;
@@ -67,7 +91,9 @@ impl Records {
                     [l.ipv4.as_ref(), l.ipv6.as_ref()]
                         .map(|p| p.map(|p| (p.dev.clone(), p.gateway)))
                 };
-                if (a.name != b.name || binding(a) != binding(b)) && linux::slot_in_use(i)? {
+                if (old.ingress != new.ingress || a.name != b.name || binding(a) != binding(b))
+                    && linux::slot_in_use(i)?
+                {
                     return Err(Error::other(
                         "WAN line label still reserved by existing connections",
                     ));
@@ -90,11 +116,34 @@ impl Records {
         } else if selection {
             linux::update_selection(&self.installed, &next, true)?;
         } else {
-            linux::transition(&self.installed, &next, false)?;
+            linux::transition(&self.installed, &next)?;
         }
         self.restoring = false;
         self.installed = next;
         self.writing = None;
         save(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wan_recovery_checks_both_sides_of_write_receipt() {
+        let mut records = Records::default();
+        assert!(records.validate().is_ok());
+        let invalid = Plane {
+            exits: [[true; 2]; 2],
+            ..Plane::default()
+        };
+        records.writing = Some(invalid.clone());
+        assert!(records.validate().is_err());
+        records.writing = None;
+        records.installed = invalid;
+        assert!(records.validate().is_err());
+        records.installed = Plane::default();
+        records.restoring = true;
+        assert!(records.validate().is_err());
     }
 }

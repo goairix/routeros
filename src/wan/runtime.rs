@@ -40,6 +40,7 @@ fn select(mode: Mode, preferred: usize, health: [Health; 2], available: [bool; 2
     std::array::from_fn(|i| i == choice)
 }
 
+/// 节点进程独占的探测轮次、下一次调度时间及 CLI 观测，没有转发授权语义。
 #[derive(Default)]
 pub struct Runtime {
     node: Option<Node>,
@@ -51,12 +52,29 @@ pub struct Runtime {
     view: Value,
 }
 impl Runtime {
-    pub fn view(&self) -> Value {
-        if self.node.is_none() {
+    /// 探测器的期望出口可能尚未写完，同时返回两族最后一次经内核回读的出口。
+    pub fn view(&self, receipt: Option<&super::recovery::Records>) -> Value {
+        let mut view = if self.node.is_none() {
             json!({"enabled":false})
         } else {
             self.view.clone()
+        };
+        if let Some(r) = receipt {
+            view["draining"] = json!(r.installed.draining);
+            view["write_pending"] = json!(r.writing.is_some());
+            if let Some(n) = &r.installed.node {
+                for (family, exits) in ["ipv4", "ipv6"].into_iter().zip(r.installed.exits) {
+                    view["last_acknowledged_exits"][family] = json!(
+                        n.lines
+                            .iter()
+                            .zip(exits)
+                            .filter_map(|(line, on)| on.then_some(&line.name))
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
         }
+        view
     }
 
     /// 每代首次装载或探测目标改变时重新判定。单纯切换模式沿用已有观测。
@@ -67,10 +85,18 @@ impl Runtime {
         installed: &Plane,
     ) -> Result<Plane> {
         let Some(cfg) = policy else {
-            *self = Self::default();
+            if self.node.is_some() {
+                *self = Self::default();
+            }
             let mut retiring = installed.clone();
             retiring.draining = retiring.node.is_some();
             retiring.exits = [[false; 2]; 2];
+            if retiring.draining && self.next.is_none_or(|t| Instant::now() >= t) {
+                self.next = Some(Instant::now() + super::health::INTERVAL);
+                if !super::linux::slot_in_use(0)? && !super::linux::slot_in_use(1)? {
+                    return Ok(Plane::default());
+                }
+            }
             return Ok(retiring);
         };
         let mut n = cfg
@@ -79,6 +105,7 @@ impl Runtime {
             .find(|n| n.name == member)
             .ok_or_else(|| Error::other("WAN node is absent"))?
             .clone();
+        n.ingress.sort();
         n.lines.sort_by(|a, b| a.name.cmp(&b.name));
         if self.node.as_ref() != Some(&n) {
             self.node = Some(n.clone());
@@ -97,8 +124,9 @@ impl Runtime {
                 .next
                 .map_or(0, |t| now.saturating_duration_since(t).as_secs());
             self.round = self.round.saturating_add(1 + skipped);
-            self.next = Some(now + std::time::Duration::from_secs(1));
+            self.next = Some(now + super::health::INTERVAL);
         }
+        #[cfg(target_os = "linux")]
         let paths = if due && installed.node.as_ref() == Some(&n) {
             Some(super::linux::available_paths(installed)?)
         } else {

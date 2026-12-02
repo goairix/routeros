@@ -19,7 +19,12 @@ pub(super) fn verify(r: &Records, image: &ConfigImage) -> Result<()> {
         if w.target() != policy(image) {
             return Err(err("WAN local target differs from image"));
         }
-        w.verify()?;
+        if w.installed.node.is_some() && w.writing.is_none() {
+            // 默认路由消失时终止规则会封住该出口，另一地址族仍可沿用原任期转发。
+            crate::wan::linux::verify_paths(&w.installed, [[false; 2]; 2])?;
+        } else {
+            w.verify()?;
+        }
     } else if policy(image).is_some() {
         return Err(err("WAN ownership receipt missing"));
     }
@@ -31,33 +36,11 @@ pub(super) fn preflight(r: &Records, image: &ConfigImage, node: &str) -> Result<
     }
     r.wan.as_ref().cloned().unwrap_or_default().verify()?;
     if let Some(p) = policy(image) {
-        let local = p
-            .nodes
-            .iter()
-            .find(|n| n.name == node)
-            .ok_or_else(|| err("WAN node binding missing"))?;
-        for line in &local.lines {
-            for path in [&line.ipv4, &line.ipv6].into_iter().flatten() {
-                let addrs = crate::interfaces::show(Some(&path.dev))?;
-                let assigned = addrs
-                    .iter()
-                    .filter_map(|a| a["addr_info"].as_array())
-                    .flatten()
-                    .any(|a| {
-                        a["local"]
-                            .as_str()
-                            .and_then(|s| s.parse::<std::net::IpAddr>().ok())
-                            == Some(path.source)
-                    });
-                let planned = image
-                    .local_addresses(node, false)
-                    .iter()
-                    .any(|a| a.dev == path.dev && a.cidr.ip == path.source);
-                if !assigned && !planned {
-                    return Err(err("WAN probe source missing on member"));
-                }
-            }
-        }
+        p.check_bindings(
+            node,
+            &image.local_addresses(node, false),
+            r.addresses.as_ref(),
+        )?;
     }
     Ok(())
 }
@@ -108,7 +91,7 @@ impl<P: Peers> Node<P> {
     pub(super) fn monitor_wan(&mut self) -> Result<()> {
         if let Some(mut w) = self.log.routes.as_ref().and_then(|r| r.wan.clone())
             && self.log.applying.is_none()
-            && w.target().is_some()
+            && (w.target().is_some() || w.installed.draining || w.writing.is_some())
         {
             let d = self
                 .current

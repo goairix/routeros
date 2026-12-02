@@ -593,6 +593,7 @@ impl<P: Peers> Node<P> {
     fn tick(&mut self) -> Result<()> {
         self.recover(true)?;
         self.monitor_wan()
+            .inspect_err(|e| self.last_error = Some(e.to_string()))
     }
     /// 只有运行中的定时器可用本进程连续观察到的期限执行离线补偿。显式恢复须有当前决定。
     fn recover(&mut self, allow_offline: bool) -> Result<()> {
