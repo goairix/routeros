@@ -669,3 +669,109 @@ fn address_receipts_protect_secondary_and_unacknowledged_write() {
     j.run(true, true, |_| Ok(()), || Ok(())).unwrap().unwrap();
     assert!(!ip(&["addr", "show", "dev", "wan0"]).contains("198.18.0.1/24"));
 }
+
+fn address_config(cidrs: &[&str], routes: Vec<Value>) -> Value {
+    let entries: Vec<_> = cidrs
+        .iter()
+        .map(|cidr| json!({"dev":"wan0","cidr":cidr}))
+        .collect();
+    json!({"interface_addresses":{"format":1,"nodes":{"local":entries},"virtual":[]},"routes":routes})
+}
+#[test]
+#[ignore = "requires private Linux network namespaces"]
+fn address_transaction_combines_route_and_dual_stack_deadline() {
+    if !isolated("address_transaction_combines_route_and_dual_stack_deadline") {
+        return;
+    }
+    let mut lab = Lab::new();
+    let routes = vec![route("203.0.113.0/24", Some("198.18.0.254"))];
+    let cfg = address_config(&["198.18.0.1/24", "2001:db8:abcd::1/64"], routes);
+    good(lab.commit_cmd(cfg, "15s").output().unwrap());
+    assert!(paths("-4", "203.0.113.0/24").contains("198.18.0.254"));
+    assert!(!ip(&["-6", "addr", "show", "to", "2001:db8:abcd::1/128"]).contains("tentative"));
+    lab.cli(&["confirm", "1"]);
+    lab.stop();
+    lab.start();
+    good(
+        lab.commit_cmd(address_config(&[], vec![]), "2s")
+            .output()
+            .unwrap(),
+    );
+    assert!(!ip(&["addr", "show", "dev", "wan0"]).contains("198.18.0.1/24"));
+    lab.stop();
+    lab.start();
+    lab.wait(|| lab.cli(&["status"])["pending_id"].is_null());
+    assert!(ip(&["addr", "show", "dev", "wan0"]).contains("198.18.0.1/24"));
+    assert!(paths("-4", "203.0.113.0/24").contains("198.18.0.254"));
+    assert_eq!(lab.cli(&["status"])["confirmed_version"], 1);
+}
+
+#[test]
+#[ignore = "requires private Linux network namespaces"]
+fn address_rollback_continues_after_external_change() {
+    if !isolated("address_rollback_continues_after_external_change") {
+        return;
+    }
+    let lab = Lab::new();
+    good(
+        lab.commit_cmd(
+            address_config(&["198.18.0.7/24", "198.19.0.7/24"], vec![]),
+            "2s",
+        )
+        .output()
+        .unwrap(),
+    );
+    ip(&[
+        "addr",
+        "change",
+        "198.19.0.7/24",
+        "dev",
+        "wan0",
+        "valid_lft",
+        "300",
+        "preferred_lft",
+        "100",
+    ]);
+    lab.wait(|| lab.cli(&["status"])["route_phase"] == "conflict");
+    let actual = ip(&["addr", "show", "dev", "wan0"]);
+    assert!(actual.contains("198.19.0.7/24"));
+    assert!(!actual.contains("198.18.0.7/24"));
+    assert_eq!(lab.cli(&["status"])["confirmed_version"], 0);
+}
+#[test]
+#[ignore = "requires private Linux network namespaces"]
+fn address_duplicate_ipv6_never_becomes_pending() {
+    if !isolated("address_duplicate_ipv6_never_becomes_pending") {
+        return;
+    }
+    let lab = Lab::new();
+    ip(&[
+        "link", "add", "dad0", "type", "veth", "peer", "name", "dad1",
+    ]);
+    let ns = format!("dad-{}", std::process::id());
+    ip(&["netns", "add", &ns]);
+    ip(&["link", "set", "dad1", "netns", &ns]);
+    ip(&["-n", &ns, "link", "set", "dad1", "up"]);
+    ip(&[
+        "-n",
+        &ns,
+        "addr",
+        "add",
+        "2001:db8:d::1/64",
+        "dev",
+        "dad1",
+        "nodad",
+    ]);
+    ip(&["link", "set", "dad0", "up"]);
+    let cfg = json!({"interface_addresses":{"format":1,"nodes":{"local":[{"dev":"dad0","cidr":"2001:db8:d::1/64"}]},"virtual":[]}});
+    let result = lab.commit_cmd(cfg, "10s").output().unwrap();
+    ip(&["netns", "del", &ns]);
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("DAD"),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!ip(&["addr", "show", "dev", "dad0"]).contains("2001:db8:d::1"));
+    assert!(lab.cli(&["status"])["pending_id"].is_null());
+}

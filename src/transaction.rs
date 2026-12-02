@@ -49,6 +49,12 @@ impl State {
                 return Err(Error::other("unsupported route snapshot"));
             }
             records.validate()?;
+            if let Some(a) = &records.addresses
+                && a.journal.as_ref().map(|j| j.version)
+                    != self.pending.as_ref().map(|p| p.version.id)
+            {
+                return Err(Error::other("address journal differs from pending version"));
+            }
             if self.pending.is_some() != records.journal.is_some() {
                 return Err(Error::other("missing route transaction state"));
             }

@@ -1,4 +1,8 @@
 mod edit;
+use crate::interfaces::{
+    address::{self, Intent as AddressIntent},
+    recovery as addresses,
+};
 pub use edit::{EditBase, RouteDraft};
 
 use crate::routes::{
@@ -104,7 +108,7 @@ enum Reply {
     #[serde(skip)]
     Interfaces(Option<String>),
     #[serde(skip)]
-    AddressPlan(Config, String, Option<String>),
+    AddressPlan(Config, String, Option<String>, addresses::Records),
     Inventory(Vec<Installed>),
     Part(String),
     End,
@@ -173,7 +177,10 @@ pub(crate) fn call_socket(path: &Path, req: Request) -> Result<Value> {
     let mut stream = UnixStream::connect(path)?;
     let mutation = matches!(
         req,
-        Request::HaCommit { .. } | Request::HaConfirm { .. } | Request::CommitRoutes { .. }
+        Request::Commit { .. }
+            | Request::HaCommit { .. }
+            | Request::HaConfirm { .. }
+            | Request::CommitRoutes { .. }
     );
     send_frame(&mut stream, &req).map_err(|e| response_error(e, mutation))?;
     read_response(&stream, mutation)
@@ -257,9 +264,14 @@ fn accept_clients(listener: UnixListener, jobs: Sender<Job>, node: Option<String
                 let (tx, rx) = mpsc::channel();
                 jobs.send((req, tx)).map_err(Error::other)?;
                 let rows = match rx.recv().map_err(Error::other)? {
-                    Reply::AddressPlan(config, node, peer) => {
-                        return crate::interfaces::address::check(&config, &node, peer.as_deref())
-                            .map(Reply::Ok);
+                    Reply::AddressPlan(config, node, peer, records) => {
+                        return crate::interfaces::address::check(
+                            &config,
+                            &node,
+                            peer.as_deref(),
+                            &records,
+                        )
+                        .map(Reply::Ok);
                     }
                     Reply::Interfaces(name) => crate::interfaces::show(name.as_deref())?,
                     Reply::Inventory(owned) => linux::show(&owned)?,
@@ -288,6 +300,10 @@ fn status(s: &State) -> Value {
         "pending_id":s.pending.as_ref().map(|p|p.version.id),
         "deadline_ms":s.pending.as_ref().map(|p|p.deadline_ms)});
     if let Some(records) = &s.routes {
+        if let Some(a) = &records.addresses {
+            v["address_confirmed"] = json!(a.owned.iter().map(|i| &i.address).collect::<Vec<_>>());
+            v["address_transaction"] = json!(a.journal);
+        }
         v["route_phase"] = json!(records.journal.as_ref().map(|j| j.phase));
         v["route_conflicts"] = json!(
             records
@@ -300,6 +316,15 @@ fn status(s: &State) -> Value {
     v
 }
 
+fn verify_addresses(r: &Records) -> Result<()> {
+    if let Some(a) = &r.addresses {
+        match &a.journal {
+            Some(j) => j.verify()?,
+            None => addresses::verify(&a.owned)?,
+        }
+    }
+    Ok(())
+}
 fn verify_routes(owned: &[Installed]) -> Result<()> {
     for i in owned {
         recovery::check(&Linux, &i.route, Some(i))?;
@@ -353,7 +378,10 @@ impl Manager {
             } else if let Some(r) = &manager.state.routes
                 && r.journal.is_none()
             {
-                manager.route_error = verify_routes(&r.owned).err().map(|e| e.to_string());
+                manager.route_error = verify_routes(&r.owned)
+                    .and_then(|()| verify_addresses(r))
+                    .err()
+                    .map(|e| e.to_string());
             }
         }
         manager.expire(now)?;
@@ -374,7 +402,10 @@ impl Manager {
             return Ok(());
         };
         if r.context != context {
-            if !r.context.same_deployment_after_reboot(&context) || r.journal.is_some() {
+            if !r.context.same_deployment_after_reboot(&context)
+                || r.journal.is_some()
+                || r.addresses.as_ref().is_some_and(|a| !a.owned.is_empty())
+            {
                 return Err(Error::other(
                     "routing namespace or boot changed; cannot verify deployment",
                 ));
@@ -430,6 +461,39 @@ impl Manager {
         Ok(())
     }
 
+    /// 地址与路由日志写入同一快照，保存失败直接停止协调循环。
+    fn address_stage(
+        &mut self,
+        add: bool,
+        undo: bool,
+        permit: impl FnMut() -> Result<()>,
+    ) -> Result<Result<()>> {
+        let Some(mut j) = self
+            .state
+            .routes
+            .as_ref()
+            .and_then(|r| r.addresses.as_ref())
+            .and_then(|a| a.journal.clone())
+        else {
+            return Ok(Ok(()));
+        };
+        j.run(
+            add,
+            undo,
+            |progress| {
+                self.state
+                    .routes
+                    .as_mut()
+                    .unwrap()
+                    .addresses
+                    .as_mut()
+                    .unwrap()
+                    .journal = Some(progress.clone());
+                self.store.save(&self.state).map_err(SaveError::into_io)
+            },
+            permit,
+        )
+    }
     /// 恢复发生冲突时保留 journal 与待确认版本，防止下一笔配置覆盖证据。
     fn undo_routes(&mut self) -> Result<bool> {
         if let Err(e) = self.context_ok() {
@@ -438,12 +502,32 @@ impl Manager {
             return Ok(false);
         }
         let mut j = self.state.routes.as_ref().unwrap().journal.clone().unwrap();
+        j.phase = Phase::RollingBack;
+        self.state.routes.as_mut().unwrap().journal = Some(j.clone());
+        self.store.save(&self.state).map_err(SaveError::into_io)?;
+        let restored = self.address_stage(false, true, || Ok(()))?.is_ok();
         let clean = recovery::rollback(&Linux, &mut j, |progress| {
             self.state.routes.as_mut().unwrap().journal = Some(progress.clone());
             self.store.save(&self.state).map_err(SaveError::into_io)
         })?;
+        let withdrawn = self.address_stage(true, true, || Ok(()))?.is_ok();
+        let clean = clean && restored && withdrawn;
         self.budget = None;
+        if !clean {
+            self.state
+                .routes
+                .as_mut()
+                .unwrap()
+                .journal
+                .as_mut()
+                .unwrap()
+                .phase = Phase::Conflict;
+            self.store.save(&self.state).map_err(SaveError::into_io)?;
+        }
         if clean {
+            if let Some(a) = &mut self.state.routes.as_mut().unwrap().addresses {
+                a.journal = None;
+            }
             self.state.routes.as_mut().unwrap().journal = None;
             self.state.pending = None;
             self.route_error = None;
@@ -458,6 +542,7 @@ impl Manager {
         seconds: u64,
         now: u64,
         start: Instant,
+        explicit_addresses: bool,
     ) -> Result<Reply> {
         let context = match self.acquire_routes() {
             Ok(v) => v,
@@ -482,6 +567,32 @@ impl Manager {
             Err(e) => return Ok(Reply::Err(e.to_string())),
         };
         config.insert("routes".into(), serde_json::value::to_raw_value(&routes)?);
+        let (want_addresses, address_state) = if explicit_addresses || records.addresses.is_some() {
+            let a = records.addresses.clone().unwrap_or_default();
+            let mut inherited = AddressIntent::default();
+            inherited.nodes.insert(
+                "local".into(),
+                a.owned.iter().map(|i| i.address.clone()).collect(),
+            );
+            let intent = if explicit_addresses {
+                match AddressIntent::parse(&config).and_then(|i| {
+                    i.validate("local", None)?;
+                    Ok(i)
+                }) {
+                    Ok(i) => i,
+                    Err(e) => return Ok(Reply::Err(e.to_string())),
+                }
+            } else {
+                inherited
+            };
+            config.insert(
+                address::KEY.into(),
+                serde_json::value::to_raw_value(&intent)?,
+            );
+            (intent.node_addresses("local").to_vec(), Some(a))
+        } else {
+            (vec![], None)
+        };
         if let Err(e) = next.commit(config, seconds, now) {
             return Ok(Reply::Err(e.to_string()));
         }
@@ -489,6 +600,19 @@ impl Manager {
             Ok(j) => j,
             Err(e) => return Ok(Reply::Err(e.to_string())),
         };
+        if let Some(mut a) = address_state {
+            let removed = j
+                .changes
+                .iter()
+                .filter_map(|c| c.before.as_ref().map(|i| i.route.clone()))
+                .collect::<Vec<_>>();
+            let aj = match a.prepare(next.last_id, &want_addresses, &removed) {
+                Ok(j) => j,
+                Err(e) => return Ok(Reply::Err(e.to_string())),
+            };
+            a.journal = Some(aj);
+            next.routes.as_mut().unwrap().addresses = Some(a);
+        }
         let deadline = next.pending.as_ref().unwrap().deadline_ms;
         let expired = || {
             start.elapsed() >= Duration::from_secs(seconds)
@@ -501,16 +625,31 @@ impl Manager {
         }
         next.routes.as_mut().unwrap().journal = Some(j.clone());
         self.persist(next)?;
-        let result = recovery::apply(
-            &Linux,
-            &mut j,
-            |progress| {
-                self.state.routes.as_mut().unwrap().journal = Some(progress.clone());
-                self.store.save(&self.state).map_err(SaveError::into_io)
-            },
-            expired,
-        )?;
-        let verified = result.and_then(|()| verify_routes(&j.desired));
+        let permit = || {
+            if expired() {
+                Err(Error::other("confirmation deadline reached"))
+            } else {
+                Ok(())
+            }
+        };
+        let mut result = self.address_stage(true, false, permit)?;
+        if result.is_ok() {
+            result = recovery::apply(
+                &Linux,
+                &mut j,
+                |progress| {
+                    self.state.routes.as_mut().unwrap().journal = Some(progress.clone());
+                    self.store.save(&self.state).map_err(SaveError::into_io)
+                },
+                expired,
+            )?;
+        }
+        if result.is_ok() {
+            result = self.address_stage(false, false, permit)?;
+        }
+        let verified = result
+            .and_then(|()| verify_routes(&j.desired))
+            .and_then(|()| verify_addresses(self.state.routes.as_ref().unwrap()));
         if verified.is_err() || expired() {
             let reason = verified
                 .err()
@@ -556,16 +695,20 @@ impl Manager {
     fn handle(&mut self, req: Request) -> Result<Reply> {
         let now = wall_ms()?;
         self.expire(now)?;
+        let explicit_addresses =
+            matches!(&req,Request::Commit{config,..} if config.contains_key(address::KEY));
         let req = match req {
-            Request::Commit { ref config, .. }
-                if config.contains_key(crate::interfaces::address::KEY) =>
-            {
-                return Ok(Reply::Err(
-                    "interface address writes require the address executor".into(),
-                ));
-            }
             Request::AddressCheck { config } => {
-                return Ok(Reply::AddressPlan(config, "local".into(), None));
+                return Ok(Reply::AddressPlan(
+                    config,
+                    "local".into(),
+                    None,
+                    self.state
+                        .routes
+                        .as_ref()
+                        .and_then(|r| r.addresses.clone())
+                        .unwrap_or_default(),
+                ));
             }
             Request::EditRoutes => {
                 let routes = self
@@ -654,6 +797,7 @@ impl Manager {
                     }
                 } else if phase.is_none()
                     && let Err(e) = verify_routes(&self.state.routes.as_ref().unwrap().owned)
+                        .and_then(|()| verify_addresses(self.state.routes.as_ref().unwrap()))
                 {
                     self.route_error = Some(e.to_string());
                     return Ok(Reply::Err(e.to_string()));
@@ -679,12 +823,12 @@ impl Manager {
         }
         let start = Instant::now();
         if let Request::Commit { config, .. } = &req
-            && (config.contains_key("routes") || self.state.routes.is_some())
+            && (explicit_addresses || config.contains_key("routes") || self.state.routes.is_some())
         {
             let Request::Commit { config, seconds } = req else {
                 unreachable!()
             };
-            let result = self.route_commit(config, seconds, now, start);
+            let result = self.route_commit(config, seconds, now, start, explicit_addresses);
             if self.state.routes.is_none() {
                 self.writer = None;
             }
@@ -694,14 +838,16 @@ impl Manager {
             && let Some(j) = journal
             && *id == j.version
         {
-            let verify = verify_routes(&j.desired).and_then(|()| {
-                for c in &j.changes {
-                    if c.after.is_none() {
-                        recovery::check(&Linux, c.route(), None)?
+            let verify = verify_addresses(self.state.routes.as_ref().unwrap())
+                .and_then(|()| verify_routes(&j.desired))
+                .and_then(|()| {
+                    for c in &j.changes {
+                        if c.after.is_none() {
+                            recovery::check(&Linux, c.route(), None)?
+                        }
                     }
-                }
-                Ok(())
-            });
+                    Ok(())
+                });
             if let Err(e) = verify {
                 return Ok(Reply::Err(e.to_string()));
             }
@@ -742,6 +888,11 @@ impl Manager {
             && let Some(r) = candidate.routes.as_mut()
             && let Some(j) = r.journal.take()
         {
+            if let Some(a) = &mut r.addresses
+                && let Some(aj) = a.journal.take()
+            {
+                a.owned = aj.desired;
+            }
             r.owned = j.desired
         }
         match self.store.save(&candidate) {
@@ -789,9 +940,12 @@ impl ArbiterSocket {
         match self.0.recv_timeout(wait) {
             Ok((request, response)) => {
                 let reply = match request {
-                    Request::AddressCheck { config } => {
-                        Reply::AddressPlan(config, members.0.into(), Some(members.1.into()))
-                    }
+                    Request::AddressCheck { config } => Reply::AddressPlan(
+                        config,
+                        members.0.into(),
+                        Some(members.1.into()),
+                        Default::default(),
+                    ),
                     Request::InterfaceShow { name } => Reply::Interfaces(name),
                     other => handle(other)
                         .map(Reply::Ok)

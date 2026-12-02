@@ -365,13 +365,25 @@ impl Journal {
                     expect(&c.item, add, add && !undo)?;
                     return Ok(false);
                 }
-                if undo && matches!(c.step, Step::Planned | Step::Writing | Step::Undoing) {
+                if undo
+                    && c.step == Step::Undoing
+                    && add
+                    && inspect(&super::show(None)?, &c.item)?.is_some()
+                {
+                    return Err(Error::other(
+                        "cannot prove acknowledgement of restored address",
+                    ));
+                }
+                if undo
+                    && (matches!(c.step, Step::Planned | Step::Writing)
+                        || c.step == Step::Undoing && !add)
+                {
                     // 未取得回执时只承认恢复前的现场；不能把同值外部项当作本次写入。
                     expect(&c.item, add, add)?;
                     return Ok(false);
                 }
                 if !undo && !matches!(c.step, Step::Planned | Step::Writing)
-                    || undo && c.step != Step::Applied
+                    || undo && !matches!(c.step, Step::Applied | Step::Undoing)
                 {
                     return Err(Error::other("inconsistent address recovery step"));
                 }

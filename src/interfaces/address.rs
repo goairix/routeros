@@ -136,36 +136,21 @@ impl Intent {
 }
 
 /// 只报告当前节点的现场检查。备机也要检查将来接管所需的 VIP 出口。
-pub(crate) fn check(config: &Config, node: &str, peer: Option<&str>) -> Result<Value> {
+pub(crate) fn check(
+    config: &Config,
+    node: &str,
+    peer: Option<&str>,
+    records: &super::recovery::Records,
+) -> Result<Value> {
     let intent = Intent::parse(config)?;
     intent.validate(node, peer)?;
-    let links = super::show(None)?;
-    for a in intent.node_addresses(node).iter().chain(&intent.vip) {
-        if !links.iter().any(|l| l["ifname"] == a.dev) {
-            return Err(Error::other(format!(
-                "interface {} missing on {node}",
-                a.dev
-            )));
-        }
-        for link in &links {
-            let rows = link["addr_info"]
-                .as_array()
-                .ok_or_else(|| Error::other("incomplete interface address inventory"))?;
-            for row in rows {
-                let ip: IpAddr = row["local"]
-                    .as_str()
-                    .ok_or_else(|| Error::other("missing local address"))?
-                    .parse()
-                    .map_err(Error::other)?;
-                if ip == a.cidr.ip {
-                    return Err(Error::other(format!(
-                        "address conflict on {node}: {ip} already on {}",
-                        link["ifname"]
-                    )));
-                }
-            }
-        }
-    }
+    let want = intent
+        .node_addresses(node)
+        .iter()
+        .chain(&intent.vip)
+        .cloned()
+        .collect::<Vec<_>>();
+    records.prepare(0, &want, &[])?;
     Ok(
         json!({"node":node,"scope":"local-preflight","node_addresses":intent.node_addresses(node),"virtual":intent.vip}),
     )
