@@ -74,6 +74,11 @@ pub struct Journal {
 pub struct Records {
     pub binding: Binding,
     pub owned: Instances,
+    #[serde(default)]
+    generations: BTreeMap<Family, String>,
+    /// 守护进程换代后的独立恢复记录，仅从空实例重建有管理权的配置。
+    #[serde(default)]
+    replay: Option<(Family, String, Journal)>,
     pub journal: Option<Journal>,
 }
 fn advance(r: &mut Running, (fact, add): &(Fact, bool)) {
@@ -313,5 +318,228 @@ mod recovery_cases {
                 .unwrap();
         }
         assert_eq!(e.read(Family::V3).unwrap(), Running::default());
+    }
+}
+
+impl Records {
+    /// 部署必须显式绑定绝对路径，管理操作始终验证原目录身份。
+    pub fn bound(existing: Option<&Self>) -> Result<Self> {
+        let path = std::env::var_os("ROUTEROS_FRR_DIR")
+            .ok_or_else(|| Error::other("OSPF backend not bound: set ROUTEROS_FRR_DIR"))?;
+        let binding = Binding::open(std::path::Path::new(&path))
+            .map_err(|e| Error::other(format!("OSPF binding: {e}")))?;
+        if let Some(r) = existing {
+            if r.binding != binding {
+                return Err(Error::other("OSPF management binding changed"));
+            }
+            return Ok(r.clone());
+        }
+        Ok(Self {
+            binding,
+            owned: Instances::new(),
+            generations: Default::default(),
+            replay: None,
+            journal: None,
+        })
+    }
+    /// 核对待确认或已确认的配置，邻接状态变化不改变配置确认结果。
+    pub fn replaying(&self) -> bool {
+        self.replay.is_some()
+    }
+    pub fn verify(&self) -> Result<()> {
+        ready(
+            self.journal
+                .as_ref()
+                .map(|j| &j.desired)
+                .unwrap_or(&self.owned),
+        )?;
+        if let Some(j) = &self.journal {
+            return j.verify(&self.binding, &self.owned);
+        }
+        for (&f, i) in &self.owned {
+            if self.binding.read_running(f)? != Running::target(Some(i)) {
+                return Err(Error::other(format!(
+                    "{} confirmed configuration differs",
+                    f.daemon()
+                )));
+            }
+        }
+        Ok(())
+    }
+    pub fn confirm(&mut self) {
+        if let Some(j) = self.journal.take() {
+            self.owned = j.desired;
+        }
+    }
+}
+
+/// 在实际启用前从同一网络命名空间回读接口地址。被动 IPv6 接口也须具有可通告的前缀。
+pub fn ready(want: &Instances) -> Result<()> {
+    if want.values().all(|i| i.interfaces.is_empty()) {
+        return Ok(());
+    }
+    let links = crate::interfaces::show(None)?;
+    for (&family, instance) in want {
+        for i in &instance.interfaces {
+            let rows = links
+                .iter()
+                .find(|l| l["ifname"] == i.dev)
+                .and_then(|l| l["addr_info"].as_array())
+                .ok_or_else(|| Error::other(format!("missing OSPF interface {}", i.dev)))?;
+            let usable = rows.iter().any(|r| {
+                if r["tentative"] == true || r["dadfailed"] == true {
+                    return false;
+                }
+                match family {
+                    Family::V2 => r["family"] == "inet",
+                    Family::V3 => r["family"] == "inet6" && (i.passive || r["scope"] == "link"),
+                }
+            });
+            if !usable {
+                return Err(Error::other(format!(
+                    "{} interface {} lacks usable address",
+                    family.daemon(),
+                    i.dev
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Records {
+    /// 候选预检一并记下进程身份；同一个守护进程内的外部删除不会触发自动重建。
+    pub fn prepare(&mut self, version: u64, want: Instances) -> Result<()> {
+        if self.replay.is_some() {
+            return Err(Error::other("OSPF daemon recovery incomplete"));
+        }
+        for f in families(&self.owned, &want) {
+            let stamp = self.binding.generation(f)?;
+            if self.generations.get(&f).is_some_and(|s| *s != stamp) {
+                return Err(Error::other("OSPF daemon restarted; reconcile required"));
+            }
+            self.generations.insert(f, stamp);
+        }
+        self.journal = Some(Journal::prepare(&self.binding, version, &self.owned, want)?);
+        Ok(())
+    }
+    /// 仅在换代证据和空现场同时成立时重新安装。每条重放命令仍沿用普通写入日志。
+    pub fn refresh(
+        &mut self,
+        pending: bool,
+        version: u64,
+        mut save: impl FnMut(&Self) -> Result<()>,
+        mut permit: impl FnMut() -> Result<()>,
+    ) -> Result<Result<()>> {
+        let desired = if pending {
+            self.journal
+                .as_ref()
+                .map(|j| &j.desired)
+                .unwrap_or(&self.owned)
+        } else {
+            &self.owned
+        };
+        let desired = desired.clone();
+        let all = families(
+            &self.owned,
+            self.journal
+                .as_ref()
+                .map(|j| &j.desired)
+                .unwrap_or(&desired),
+        );
+        for f in all {
+            let stamp = match self.binding.generation(f) {
+                Ok(s) => s,
+                Err(e) => return Ok(Err(e)),
+            };
+            if self.generations.get(&f) == Some(&stamp)
+                && self
+                    .replay
+                    .as_ref()
+                    .is_none_or(|(family, _, _)| *family != f)
+            {
+                continue;
+            }
+            let want = desired
+                .get(&f)
+                .cloned()
+                .map(|i| Instances::from([(f, i)]))
+                .unwrap_or_default();
+            let actual = match self.binding.read_running(f) {
+                Ok(s) => s,
+                Err(e) => return Ok(Err(e)),
+            };
+            if self
+                .replay
+                .as_ref()
+                .is_some_and(|(family, _, _)| *family != f)
+            {
+                continue;
+            }
+            let mut j = match self.replay.as_ref() {
+                Some((_, old, j)) if *old == stamp => j.clone(),
+                _ if actual == Running::target(want.get(&f)) => {
+                    self.generations.insert(f, stamp);
+                    self.replay = None;
+                    self.align(f, pending);
+                    save(self)?;
+                    continue;
+                }
+                _ if actual.facts.is_empty() && !want.is_empty() => {
+                    match Journal::prepare(&self.binding, version, &Instances::new(), want.clone())
+                    {
+                        Ok(j) => j,
+                        Err(e) => return Ok(Err(e)),
+                    }
+                }
+                _ => {
+                    return Ok(Err(Error::other(format!(
+                        "{} restarted with external configuration",
+                        f.daemon()
+                    ))));
+                }
+            };
+            let binding = self.binding.clone();
+            self.replay = Some((f, stamp.clone(), j.clone()));
+            save(self)?;
+            let reverting = j.desired != want;
+            let result = j.run(
+                &binding,
+                &Instances::new(),
+                reverting,
+                |progress| {
+                    self.replay = Some((f, stamp.clone(), progress.clone()));
+                    save(self)
+                },
+                &mut permit,
+            )?;
+            if result.is_err() {
+                return Ok(result);
+            }
+            self.replay = None;
+            if reverting {
+                save(self)?;
+                return Ok(Err(Error::other("OSPF replay rolled back; retry recovery")));
+            }
+            self.generations.insert(f, stamp);
+            self.align(f, pending);
+            save(self)?;
+        }
+        Ok(Ok(()))
+    }
+    fn align(&mut self, f: Family, pending: bool) {
+        if let Some(j) = &mut self.journal
+            && let Some(p) = j.progress.get_mut(&f)
+        {
+            p.cursor = if pending {
+                Running::target(self.owned.get(&f))
+                    .delta(&Running::target(j.desired.get(&f)))
+                    .len()
+            } else {
+                0
+            };
+            p.writing = None;
+            p.error = None;
+        }
     }
 }

@@ -1,4 +1,5 @@
 mod edit;
+mod protocols;
 use crate::interfaces::{
     address::{self, Intent as AddressIntent},
     recovery as addresses,
@@ -302,6 +303,9 @@ fn status(s: &State) -> Value {
         "pending_id":s.pending.as_ref().map(|p|p.version.id),
         "deadline_ms":s.pending.as_ref().map(|p|p.deadline_ms)});
     if let Some(records) = &s.routes {
+        if let Some(p) = &records.ospf {
+            v["ospf_state"] = json!(p);
+        }
         if let Some(a) = &records.addresses {
             v["address_confirmed"] = json!(a.owned.iter().map(|i| &i.address).collect::<Vec<_>>());
             v["address_transaction"] = json!(a.journal);
@@ -338,6 +342,7 @@ fn verify_routes(owned: &[Installed]) -> Result<()> {
 struct Manager {
     writer: Option<UnixListener>,
     route_error: Option<String>,
+    ospf_error: Option<String>,
     /// 目录同步失败后，内存不能作为继续写入的依据。
     storage_uncertain: bool,
     store: Store,
@@ -360,6 +365,7 @@ impl Manager {
         let mut manager = Self {
             writer: None,
             route_error: None,
+            ospf_error: None,
             storage_uncertain: false,
             state,
             store,
@@ -404,7 +410,8 @@ impl Manager {
             return Ok(());
         };
         if r.context != context {
-            if !r.context.same_deployment_after_reboot(&context)
+            if r.ospf.is_some()
+                || !r.context.same_deployment_after_reboot(&context)
                 || r.journal.is_some()
                 || r.addresses.as_ref().is_some_and(|a| !a.owned.is_empty())
             {
@@ -512,7 +519,18 @@ impl Manager {
             self.state.routes.as_mut().unwrap().journal = Some(progress.clone());
             self.store.save(&self.state).map_err(SaveError::into_io)
         })?;
-        let withdrawn = self.address_stage(true, true, || Ok(()))?.is_ok();
+        let replay = self.refresh_ospf(false)?;
+        let protocols_restored = self.ospf_stage(true, || Ok(()))?.is_ok()
+            && !self
+                .state
+                .routes
+                .as_ref()
+                .and_then(|r| r.ospf.as_ref())
+                .is_some_and(|p| p.replaying());
+        if let Err(error) = replay {
+            self.ospf_error = Some(error.to_string());
+        }
+        let withdrawn = protocols_restored && self.address_stage(true, true, || Ok(()))?.is_ok();
         let clean = clean && restored && withdrawn;
         self.budget = None;
         if !clean {
@@ -527,6 +545,12 @@ impl Manager {
             self.store.save(&self.state).map_err(SaveError::into_io)?;
         }
         if clean {
+            if let Some(p) = self.state.routes.as_mut().unwrap().ospf.as_mut() {
+                p.journal = None;
+                if p.owned.is_empty() {
+                    self.state.routes.as_mut().unwrap().ospf = None;
+                }
+            }
             if let Some(a) = &mut self.state.routes.as_mut().unwrap().addresses {
                 a.journal = None;
             }
@@ -543,16 +567,18 @@ impl Manager {
         mut config: Config,
         seconds: u64,
         now: u64,
-        start: Instant,
         explicit_addresses: bool,
+        explicit_ospf: bool,
         draft_routes: Option<Vec<crate::routes::Route>>,
     ) -> Result<Reply> {
+        let start = Instant::now();
         let context = match self.acquire_routes() {
             Ok(v) => v,
             Err(e) => return Ok(Reply::Err(e.to_string())),
         };
         let mut next = self.state.clone();
         let records = next.routes.get_or_insert_with(|| Records {
+            ospf: None,
             addresses: None,
             context: context.clone(),
             format: 1,
@@ -601,6 +627,13 @@ impl Manager {
         } else {
             (vec![], None)
         };
+        let version = match next.last_id.checked_add(1) {
+            Some(v) => v,
+            None => return Ok(Reply::Err("version overflow".into())),
+        };
+        if let Err(e) = protocols::prepare(records, &mut config, version, explicit_ospf) {
+            return Ok(Reply::Err(e.to_string()));
+        }
         if let Err(e) = next.commit(config, seconds, now) {
             return Ok(Reply::Err(e.to_string()));
         }
@@ -656,11 +689,15 @@ impl Manager {
             )?;
         }
         if result.is_ok() {
+            result = self.ospf_stage(false, permit)?;
+        }
+        if result.is_ok() {
             result = self.address_stage(false, false, permit)?;
         }
         let verified = result
             .and_then(|()| verify_routes(&j.desired))
-            .and_then(|()| verify_addresses(self.state.routes.as_ref().unwrap()));
+            .and_then(|()| verify_addresses(self.state.routes.as_ref().unwrap()))
+            .and_then(|()| protocols::verify(self.state.routes.as_ref().unwrap()));
         if verified.is_err() || expired() {
             let reason = verified
                 .err()
@@ -706,8 +743,12 @@ impl Manager {
     fn handle(&mut self, req: Request) -> Result<Reply> {
         let now = wall_ms()?;
         self.expire(now)?;
-        if let Request::Commit { config, .. } = &req
-            && let Err(e) = crate::protocols::ospf::unavailable(config, &["local"])
+        let explicit_ospf =
+            matches!(&req,Request::Commit{config,..} if config.contains_key("protocols"));
+        if explicit_ospf
+            && let Err(e) = crate::protocols::ospf::recovery::Records::bound(
+                self.state.routes.as_ref().and_then(|r| r.ospf.as_ref()),
+            )
         {
             return Ok(Reply::Err(e.to_string()));
         }
@@ -799,6 +840,9 @@ impl Manager {
             }
             Request::Status => {
                 let mut v = status(&self.state);
+                if let Some(e) = &self.ospf_error {
+                    v["ospf_error"] = json!(e);
+                }
                 if let Some(err) = &self.route_error {
                     v["route_error"] = json!(err)
                 }
@@ -863,7 +907,10 @@ impl Manager {
         }
         let start = Instant::now();
         if let Request::Commit { config, .. } = &req
-            && (explicit_addresses || config.contains_key("routes") || self.state.routes.is_some())
+            && (explicit_ospf
+                || explicit_addresses
+                || config.contains_key("routes")
+                || self.state.routes.is_some())
         {
             let Request::Commit { config, seconds } = req else {
                 unreachable!()
@@ -872,8 +919,8 @@ impl Manager {
                 config,
                 seconds,
                 now,
-                start,
                 explicit_addresses,
+                explicit_ospf,
                 draft_routes,
             );
             if self.state.routes.is_none() {
@@ -885,7 +932,8 @@ impl Manager {
             && let Some(j) = journal
             && *id == j.version
         {
-            let verify = verify_addresses(self.state.routes.as_ref().unwrap())
+            let verify = protocols::verify(self.state.routes.as_ref().unwrap())
+                .and_then(|()| verify_addresses(self.state.routes.as_ref().unwrap()))
                 .and_then(|()| verify_routes(&j.desired))
                 .and_then(|()| {
                     for c in &j.changes {
@@ -940,6 +988,12 @@ impl Manager {
                 && let Some(aj) = a.journal.take()
             {
                 a.owned = aj.desired;
+            }
+            if let Some(p) = r.ospf.as_mut() {
+                p.confirm();
+                if p.owned.is_empty() {
+                    r.ospf = None;
+                }
             }
             r.owned = j.desired
         }
@@ -1040,8 +1094,27 @@ pub fn serve(dir: &Path) -> Result<()> {
     }
     let mut manager = Manager::open(dir)?;
     let rx = listen(dir, &manager.store)?;
+    let mut next_ospf = Instant::now();
     loop {
         manager.expire(wall_ms()?)?;
+        let monitoring = manager
+            .state
+            .routes
+            .as_ref()
+            .is_some_and(|r| r.ospf.is_some())
+            && manager.route_error.is_none();
+        if monitoring && Instant::now() >= next_ospf {
+            let pending = manager
+                .state
+                .routes
+                .as_ref()
+                .and_then(|r| r.journal.as_ref())
+                .is_some_and(|j| j.phase == Phase::Pending);
+            if pending || manager.state.pending.is_none() {
+                manager.ospf_error = manager.refresh_ospf(pending)?.err().map(|e| e.to_string());
+            }
+            next_ospf = Instant::now() + Duration::from_secs(1);
+        }
         let job = match manager.budget {
             Some((start, total)) => {
                 // 周期性复查墙钟，以便系统时间向前调整时及时处理绝对截止时间。
@@ -1054,6 +1127,13 @@ pub fn serve(dir: &Path) -> Result<()> {
                     Err(RecvTimeoutError::Disconnected) => {
                         return Err(Error::other("listener stopped"));
                     }
+                }
+            }
+            None if monitoring => {
+                match rx.recv_timeout(next_ospf.saturating_duration_since(Instant::now())) {
+                    Ok(job) => job,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(e) => return Err(Error::other(e)),
                 }
             }
             None => rx.recv().map_err(Error::other)?,

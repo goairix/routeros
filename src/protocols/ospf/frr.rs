@@ -307,3 +307,42 @@ mod transport_tests {
         assert_eq!(Running::parse(Family::V2, raw).unwrap().facts.len(), 2);
     }
 }
+
+impl Binding {
+    /// 从已连接套接字核实对端进程，启动周期、PID 与启动时刻共同标识一次 FRR 运行。
+    #[cfg(target_os = "linux")]
+    pub fn generation(&self, f: Family) -> Result<String> {
+        use std::os::fd::AsRawFd;
+        let session = self.session(f)?;
+        let mut peer = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = std::mem::size_of_val(&peer) as libc::socklen_t;
+        // 内核为已连接的 Unix socket 返回固定大小的 peer credentials。
+        if unsafe {
+            libc::getsockopt(
+                session.0.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut peer as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        } != 0
+        {
+            return Err(Error::last_os_error());
+        }
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", peer.pid))?;
+        let ticks = stat
+            .rsplit_once(')')
+            .and_then(|(_, s)| s.split_whitespace().nth(19))
+            .ok_or_else(|| Error::other("missing FRR process start time"))?;
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+        Ok(format!("{}:{}:{ticks}", boot.trim(), peer.pid))
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub fn generation(&self, _: Family) -> Result<String> {
+        Err(Error::other("OSPF process identity requires Linux"))
+    }
+}

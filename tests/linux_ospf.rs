@@ -1,0 +1,20 @@
+//! 真实 FRR 与 Rust 管理服务使用独立网络命名空间、socket 目录及状态目录。
+#![cfg(target_os = "linux")]
+use std::process::Command;
+
+#[test]
+#[ignore = "requires isolated Linux networking and FRRouting 8.4.4"]
+fn ospf_transaction() {
+    let status = Command::new("unshare")
+        .args([
+            "--net",
+            "python3",
+            "-B",
+            "tests/ospf/lab.py",
+            "transaction",
+            env!("CARGO_BIN_EXE_routeros"),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}

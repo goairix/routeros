@@ -413,3 +413,23 @@ fn ospf_model_rejects_unbound_backend_before_commit() {
     );
     assert!(lab.ok(&["status"])["pending_id"].is_null());
 }
+
+#[test]
+fn ospf_transaction_binding_error_is_reported_before_allocating_version() {
+    let lab = Lab::new();
+    let file = lab.dir.join("unbound.json");
+    fs::write(
+        &file,
+        r#"{"protocols":{"format":1,"nodes":{"local":{"ospfv3":{}}}}}"#,
+    )
+    .unwrap();
+    let out = lab.run(&[
+        "commit",
+        "--file",
+        file.to_str().unwrap(),
+        "--confirm-within",
+        "5s",
+    ]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("OSPF backend not bound"));
+    assert!(lab.ok(&["status"])["pending_id"].is_null());
+}
