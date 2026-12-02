@@ -9,8 +9,11 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ospf"))
-import lab as standalone_lab
+import lab as standalone_lab  # noqa: E402
 from lab import Router, run, wait  # noqa: E402
+
+sys.path.append(str(Path(__file__).resolve().parents[1] / "ha"))
+from messages import exchange, json_frame  # noqa: E402
 
 
 def link(left, right, index):
@@ -140,7 +143,8 @@ def exercise(root, stack, product):
             c.ns,
             "sh",
             "-ec",
-            "mount -t proc proc /proc; echo 1 > /proc/sys/net/ipv4/ip_forward; echo 1 > /proc/sys/net/ipv6/conf/all/forwarding",
+            "mount -t proc proc /proc; echo 1 > /proc/sys/net/ipv4/ip_forward; "
+            "echo 1 > /proc/sys/net/ipv6/conf/all/forwarding",
         )
 
         def probe(n, check=True):
@@ -225,7 +229,11 @@ def exercise(root, stack, product):
         # 只撤销 IPv6 出站清单，IPv4 原有路径在整个确认窗口内仍可双向使用。
         c.cli(
             "shell",
-            input=f"configure\ndelete protocols bgp neighbor {hosts(1,2)[1]} export {prefixes[1]}\ncommit --confirm-within 9s\n",
+            input=(
+                "configure\n"
+                f"delete protocols bgp neighbor {hosts(1,2)[1]} export {prefixes[1]}\n"
+                "commit --confirm-within 9s\n"
+            ),
         )
         wait(lambda: not learned(a, prefixes[1], hosts(1, 1)[1]), 8)
         while not learned(a, prefixes[1], hosts(1, 1)[1]):
@@ -352,10 +360,31 @@ def transaction(root, stack):
     assert view["kernel"][0]["dev"] == "wan1"
     c.cli(
         "shell",
-        input="configure\ndelete protocols bgp neighbor 10.81.1.2 export 192.0.2.0/24\ncompare\ncommit --confirm-within 10s\n",
+        input=(
+            "configure\n"
+            "delete protocols bgp neighbor 10.81.1.2 export 192.0.2.0/24\n"
+            "compare\ncommit --confirm-within 10s\n"
+        ),
     )
     wait(lambda: not learned(a, "192.0.2.0/24", "10.81.1.1"), 8)
     wait(lambda: learned(a, "192.0.2.0/24", "10.81.1.1"), 20)
+    # 旧编辑客户端只认识 OSPF；提交路由时继承 BGP，新客户端的旧基线不能清空它。
+    def request(msg):
+        return json.loads(exchange(c.state / "control.sock", json_frame(msg)))
+
+    stale = request("edit_protocols")["Ok"]
+    legacy = request("edit_all")["Ok"]
+    assert "bgp" not in legacy["protocols"]["nodes"]["local"]
+    legacy.pop("protocols")
+    legacy.pop("addresses", None)
+    legacy["routes"] = [{"destination": "198.18.42.0/24", "dev": "lan0", "metric": 42}]
+    payload = {"draft": legacy, "seconds": 20, "request": None}
+    next_id = request({"commit_routes": payload})["Ok"]["pending_id"]
+    c.cli("confirm", str(next_id))
+    stale["protocols"]["nodes"]["local"] = {"bgp": {}}
+    payload["draft"] = stale
+    assert "stale" in request({"commit_routes": payload})["Err"]
+    assert json.loads(c.cli(*query).stdout)["version"] == next_id
     bgp(c, "router bgp 65010", "bgp router-id 192.0.2.99")
     assert c.commit(config, check=False).returncode
     assert "bgp router-id 192.0.2.99" in c.running("bgpd")
