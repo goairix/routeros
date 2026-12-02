@@ -474,3 +474,23 @@ fn ebgp_model_file_refusal_preserves_baseline() {
     );
     assert_eq!(lab.ok(&["status"])["confirmed_version"], 0);
 }
+
+#[test]
+fn ebgp_shell_compares_prefixes_and_preserves_version() {
+    use std::process::Stdio;
+    let lab = Lab::new();
+    let mut child = lab
+        .cmd()
+        .arg("shell")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"configure\nset protocols bgp local-as 65010\nset protocols bgp neighbor fd81::2 remote-as 65021\nset protocols bgp neighbor fd81::2 import ::/0\nset protocols bgp neighbor fd81::2 export 2001:db8::/32\ndelete protocols bgp neighbor fd81::2 import ::/0\ncompare\ndiscard\nexit\nexit\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let diff = String::from_utf8_lossy(&output.stdout);
+    assert!(diff.contains("+ set protocols bgp neighbor fd81::2 export 2001:db8::/32"));
+    assert!(!diff.contains("import"));
+    assert_eq!(lab.ok(&["status"])["confirmed_version"], 0);
+}

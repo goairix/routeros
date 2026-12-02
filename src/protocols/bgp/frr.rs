@@ -284,8 +284,8 @@ pub fn read_peer(binding: &Binding, peer: std::net::IpAddr) -> Result<Value> {
     let family = if peer.is_ipv4() { "ipv4" } else { "ipv6" };
     let mut v = serde_json::json!({});
     let mut s = binding.session("bgpd")?;
+    v["neighbor"] = serde_json::from_str(&s.cmd(&format!("show bgp neighbors {peer} json"))?)?;
     for (field, suffix) in [
-        ("neighbor", ""),
         ("accepted", " routes"),
         ("advertised", " advertised-routes"),
     ] {

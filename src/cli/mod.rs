@@ -2,6 +2,7 @@
 //! 交互终端按当前模式补全命令，管道按完整命令逐行执行。
 //! 运行态查询与提交走 Unix socket。服务端负责核对版本、任期和内核所有权，并执行限时回滚。
 
+mod bgp;
 mod completion;
 mod ospf;
 
@@ -25,6 +26,8 @@ type Routes = BTreeMap<(String, u32), Route>;
 /// original 始终代表开始编辑或上次成功提交时看到的版本，用于生成可审阅的差异。
 struct Draft {
     base: EditBase,
+    original_bgp: routeros::protocols::bgp::Nodes,
+    bgp: routeros::protocols::bgp::Nodes,
     original_protocols: Nodes,
     protocols: Nodes,
     original: Routes,
@@ -35,7 +38,8 @@ struct Draft {
 
 impl Draft {
     fn open(dir: &Path) -> Result<Self> {
-        let draft: RouteDraft = serde_json::from_value(service::call(dir, Request::EditAll)?)?;
+        let draft: RouteDraft =
+            serde_json::from_value(service::call(dir, Request::EditProtocols)?)?;
         let original: Routes = draft
             .routes
             .into_iter()
@@ -43,12 +47,16 @@ impl Draft {
             .collect();
         let mut addresses = draft.addresses.unwrap_or_default();
         addresses.canonicalize();
-        let mut protocols: Nodes = match draft.protocols {
-            Some(v) => serde_json::from_value(v["nodes"].clone())?,
-            None => Nodes::new(),
-        };
+        let mut snapshot = draft
+            .protocols
+            .map(|mut p| p["nodes"].take())
+            .unwrap_or_else(|| serde_json::json!({}));
+        let bgp = bgp::take(&mut snapshot)?;
+        let mut protocols: Nodes = serde_json::from_value(snapshot)?;
         protocols.retain(|_, m| !m.is_empty());
         Ok(Self {
+            original_bgp: bgp.clone(),
+            bgp,
             original_protocols: protocols.clone(),
             protocols,
             original_addresses: addresses.clone(),
@@ -60,7 +68,8 @@ impl Draft {
     }
 
     fn changed(&self) -> bool {
-        self.original_protocols != self.protocols
+        self.original_bgp != self.bgp
+            || self.original_protocols != self.protocols
             || self.original != self.current
             || self.original_addresses != self.addresses
     }
@@ -103,8 +112,10 @@ impl Draft {
         if !self.changed() {
             return writeln!(out, "没有未提交的变更");
         }
-        let old = ospf::lines(&self.original_protocols, self.base.role.is_some());
-        let new = ospf::lines(&self.protocols, self.base.role.is_some());
+        let mut old = ospf::lines(&self.original_protocols, self.base.role.is_some());
+        let mut new = ospf::lines(&self.protocols, self.base.role.is_some());
+        old.extend(bgp::lines(&self.original_bgp, self.base.role.is_some()));
+        new.extend(bgp::lines(&self.bgp, self.base.role.is_some()));
         for row in old.difference(&new) {
             writeln!(out, "- {row}")?;
         }
@@ -167,11 +178,13 @@ impl Draft {
         if !self.changed() {
             return Err(Error::other("没有未提交的变更"));
         }
+        let mut changes =
+            routeros::protocols::ospf::patch(&self.original_protocols, &self.protocols);
+        bgp::patch(&self.original_bgp, &self.bgp, &mut changes)?;
         let draft = RouteDraft {
             base: self.base.clone(),
-            protocols: (self.protocols != self.original_protocols).then(|| {
-                routeros::protocols::ospf::patch(&self.original_protocols, &self.protocols)
-            }),
+            protocols: (self.protocols != self.original_protocols || self.bgp != self.original_bgp)
+                .then_some(changes),
             addresses: (self.original_addresses != self.addresses).then(|| self.addresses.clone()),
             routes: self.current.values().cloned().collect(),
         };
@@ -192,6 +205,7 @@ impl Draft {
             .ok_or_else(|| Error::other("missing deadline; check status"))?;
         // 若本次变更超时，后续编辑仍绑定该版本，服务会要求重新读取已回滚的基线。
         self.base.version = id;
+        self.original_bgp.clone_from(&self.bgp);
         self.original_protocols.clone_from(&self.protocols);
         self.original.clone_from(&self.current);
         self.original_addresses.clone_from(&self.addresses);
@@ -314,6 +328,14 @@ fn command(
                     }
                 }
                 [verb @ ("set" | "delete"), path @ ..]
+                    if matches!(
+                        path,
+                        ["protocols", "bgp", ..] | ["nodes", _, "protocols", "bgp", ..]
+                    ) =>
+                {
+                    bgp::edit(&mut d.bgp, d.base.role.is_some(), *verb == "set", path)?
+                }
+                [verb @ ("set" | "delete"), path @ ..]
                     if matches!(path, ["protocols", ..] | ["nodes", _, "protocols", ..]) =>
                 {
                     ospf::edit(
@@ -344,6 +366,14 @@ fn show(dir: &Path, args: &[&str], out: &mut impl Write) -> Result<()> {
         ["interfaces"] => Request::InterfaceShow { name: None },
         ["interfaces", name] => Request::InterfaceShow {
             name: Some((*name).to_owned()),
+        },
+        ["protocols", "bgp", "neighbor", peer, tail @ ..] if tail.len() <= 1 => Request::BgpShow {
+            peer: peer.parse().map_err(Error::other)?,
+            destination: tail
+                .first()
+                .map(|d| d.parse())
+                .transpose()
+                .map_err(Error::other)?,
         },
         ["protocols", f, rest @ ..] if rest.len() <= 1 => Request::OspfShow {
             family: Family::parse(f)?,

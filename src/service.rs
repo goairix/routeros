@@ -76,6 +76,12 @@ pub enum Request {
     EditConfig,
     /// 包含已确认协议意图的新编辑协议。
     EditAll,
+    /// 可接收 BGP 的编辑协议，旧 EditAll 仍只返回 OSPF。
+    EditProtocols,
+    BgpShow {
+        peer: std::net::IpAddr,
+        destination: Option<std::net::IpAddr>,
+    },
     OspfShow {
         family: crate::protocols::ospf::Family,
         destination: Option<std::net::IpAddr>,
@@ -116,6 +122,13 @@ pub(crate) enum Reply {
     /// 连接线程继承节点的网络命名空间，独立完成查询以免阻塞确认或超时回滚。
     #[serde(skip)]
     Interfaces(Option<String>),
+    #[serde(skip)]
+    BgpView(
+        std::net::IpAddr,
+        Option<std::net::IpAddr>,
+        Option<Box<crate::protocols::bgp::recovery::Records>>,
+        u64,
+    ),
     #[serde(skip)]
     OspfView(
         crate::protocols::ospf::Family,
@@ -288,6 +301,9 @@ fn accept_clients(listener: UnixListener, jobs: Sender<Job>, node: Option<String
                             records.as_deref(),
                         )
                         .map(Reply::Ok);
+                    }
+                    Reply::BgpView(peer, d, p, v) => {
+                        return protocols::bgp_view(peer, d, p.as_deref(), v).map(Reply::Ok);
                     }
                     Reply::OspfView(f, d, p, v) => {
                         return protocols::view(f, d, p.as_deref(), v).map(Reply::Ok);
@@ -807,6 +823,18 @@ impl Manager {
                     self.state.routes.clone().map(Box::new),
                 ));
             }
+            Request::BgpShow { peer, destination } => {
+                return Ok(Reply::BgpView(
+                    peer,
+                    destination,
+                    self.state
+                        .routes
+                        .as_ref()
+                        .and_then(|r| r.bgp.clone())
+                        .map(Box::new),
+                    self.state.active().id,
+                ));
+            }
             Request::OspfShow {
                 family,
                 destination,
@@ -822,7 +850,10 @@ impl Manager {
                     self.state.active().id,
                 ));
             }
-            Request::EditRoutes | Request::EditConfig | Request::EditAll => {
+            Request::EditRoutes
+            | Request::EditConfig
+            | Request::EditAll
+            | Request::EditProtocols => {
                 let mut intent = AddressIntent::default();
                 if let Some(a) = self
                     .state
@@ -849,8 +880,30 @@ impl Manager {
                         role: None,
                     },
                     routes,
-                    protocols:matches!(req,Request::EditAll).then(||json!({"format":1,"nodes":{"local":self.state.routes.as_ref().and_then(|r|r.ospf.as_ref()).map(|p|p.owned.clone()).unwrap_or_default()}})),
-                    addresses: matches!(req, Request::EditConfig | Request::EditAll).then_some(intent),
+                    protocols: matches!(req, Request::EditAll | Request::EditProtocols).then(
+                        || {
+                            let r = self.state.routes.as_ref();
+                            let mut node = json!(
+                                r.and_then(|r| r.ospf.as_ref())
+                                    .map(|p| &p.owned)
+                                    .cloned()
+                                    .unwrap_or_default()
+                            );
+                            if matches!(req, Request::EditProtocols)
+                                && let Some(b) = r
+                                    .and_then(|r| r.bgp.as_ref())
+                                    .and_then(|b| b.owned.instance.as_ref())
+                            {
+                                node["bgp"] = json!(b);
+                            }
+                            json!({"format":1,"nodes":{"local":node}})
+                        },
+                    ),
+                    addresses: matches!(
+                        req,
+                        Request::EditConfig | Request::EditAll | Request::EditProtocols
+                    )
+                    .then_some(intent),
                 })?));
             }
             Request::CommitRoutes {
@@ -1036,6 +1089,8 @@ impl Manager {
         let update = match req {
             Request::EditRoutes
             | Request::EditConfig
+            | Request::EditProtocols
+            | Request::BgpShow { .. }
             | Request::EditAll
             | Request::OspfShow { .. }
             | Request::CommitRoutes { .. }

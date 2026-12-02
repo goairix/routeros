@@ -249,3 +249,41 @@ pub(crate) fn view(
     }
     Ok(v)
 }
+
+/// 只查询本节点受管邻居。发布权限同时要求本机回执与运行策略一致。
+pub(crate) fn bgp_view(
+    peer: std::net::IpAddr,
+    dest: Option<std::net::IpAddr>,
+    state: Option<&bgp::recovery::Records>,
+    version: u64,
+) -> Result<serde_json::Value> {
+    let p = state.ok_or_else(|| Error::other("no managed BGP instance"))?;
+    let t = p.target();
+    let neighbor = t
+        .instance
+        .as_ref()
+        .and_then(|i| i.neighbors.iter().find(|n| n.address == peer))
+        .ok_or_else(|| Error::other("unknown managed BGP neighbor"))?;
+    let mut v = bgp::frr::read_peer(&p.binding, peer)?;
+    v["version"] = serde_json::json!(version);
+    v["configured"] = serde_json::json!(neighbor);
+    match p.verify(t) {
+        Ok(()) => v["publish_permitted"] = serde_json::json!(t.publish),
+        Err(e) => {
+            v["publish_permitted"] = serde_json::Value::Null;
+            v["readback_error"] = serde_json::json!(e.to_string());
+        }
+    }
+    if let Some(ip) = dest {
+        if ip.is_ipv4() != peer.is_ipv4() {
+            return Err(Error::other("destination family mismatch"));
+        }
+        v["kernel"] = serde_json::json!(crate::iproute2::rows(&[
+            "-j",
+            "route",
+            "get",
+            &ip.to_string()
+        ])?);
+    }
+    Ok(v)
+}

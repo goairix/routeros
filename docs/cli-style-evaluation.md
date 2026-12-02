@@ -94,3 +94,19 @@ commit --confirm-within 30s
 双机模式在当前主机的配置草稿中指定真实节点 ID。例如，`set nodes A protocols ospf router-id 192.0.2.1` 和 `set nodes B protocols ospf router-id 192.0.2.2` 分别配置两端。接口路径同样加上 `nodes A` 或 `nodes B`。登录对应节点执行 `show protocols ospfv3` 查看该节点的运行状态。每台管理服务的 `ROUTEROS_FRR_DIR` 应指向同一网络命名空间内该节点自己的 socket 目录。
 
 从已有单机安装引导双机时，若单机已管理 OSPF，先撤下并确认 `local` 的协议实例，再引导集群并按节点 ID 配置。撤下实例会中断相应邻接，需安排维护窗口。
+
+### 双栈 eBGP
+
+在单机配置模式中，以下命令为一个 IPv4 邻居设置精确的收发清单。IPv6 邻居使用相同命令，填写 IPv6 邻居地址及前缀。两个方向的清单初始均为空。
+
+```text
+set protocols bgp local-as 65010
+set protocols bgp router-id 192.0.2.1
+set protocols bgp neighbor 192.0.2.2 remote-as 65021
+set protocols bgp neighbor 192.0.2.2 import 0.0.0.0/0
+set protocols bgp neighbor 192.0.2.2 export 198.51.100.0/24
+compare
+commit --confirm-within 30s
+```
+
+使用 `delete protocols bgp neighbor 192.0.2.2 export 198.51.100.0/24` 撤销单条许可。操作模式的 `show protocols bgp neighbor 192.0.2.2` 读取会话、接受和已通告的路由，可追加同地址族的目的地址查询内核下一跳。脚本入口为 `protocols show bgp neighbor ADDRESS [DESTINATION]`。

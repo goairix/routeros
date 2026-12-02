@@ -165,6 +165,15 @@ def transaction(root, stack):
     c.daemon("bgpd")
     wait(lambda: "router bgp 65010" in c.running("bgpd"))
     wait(lambda: learned(a, "192.0.2.0/24", "10.81.1.1"), 30)
+    # 文件创建的实例能够经 shell 编辑，限时回滚后恢复原有的通告。
+    query = ("protocols", "show", "bgp", "neighbor", "10.81.1.2")
+    view = json.loads(c.cli(*query, "10.81.1.2").stdout)
+    assert view["version"] == version and view["publish_permitted"]
+    assert "192.0.2.0/24" in view["advertised"]["advertisedRoutes"]
+    assert view["kernel"][0]["dev"] == "wan1"
+    c.cli("shell", input="configure\ndelete protocols bgp neighbor 10.81.1.2 export 192.0.2.0/24\ncompare\ncommit --confirm-within 10s\n")
+    wait(lambda: not learned(a, "192.0.2.0/24", "10.81.1.1"), 8)
+    wait(lambda: learned(a, "192.0.2.0/24", "10.81.1.1"), 20)
     bgp(c, "router bgp 65010", "bgp router-id 192.0.2.99")
     assert c.commit(config, check=False).returncode
     assert "bgp router-id 192.0.2.99" in c.running("bgpd")
