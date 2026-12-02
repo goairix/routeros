@@ -15,6 +15,8 @@ macro_rules! cluster_cases {
 }
 
 cluster_cases!(
+    ebgp_takeover,
+    ebgp_session_fence,
     ospf_takeover_and_rollback,
     address_plan_selects_node_and_virtual,
     warm_neighbor_forwarding_after_takeover,
