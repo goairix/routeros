@@ -110,6 +110,7 @@ struct Binding {
     ha_format: u32,
     cluster: String,
     node: String,
+    peer: String,
     config_digest: [u8; 32],
     checkpoint: Checkpoint,
 }
@@ -137,6 +138,7 @@ impl Manifest {
             ha_format: 1,
             cluster: self.config.cluster.clone(),
             node: self.config.nodes[i].id.clone(),
+            peer: self.config.nodes[1 - i].id.clone(),
             config_digest: digest(&serde_json::to_vec(&self.config)?),
             checkpoint: self.checkpoint,
         })
@@ -417,6 +419,41 @@ pub fn init(dir: &Path, file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 从节点私有目录读取绑定。无头或不完整的节点不提供复制端点。
+pub fn replication_endpoint(dir: &Path) -> Result<super::wire::Endpoint> {
+    let dir = location(dir)?;
+    let header = read_binding(&dir)?;
+    for name in ["ha-backup.json", "ha-replica.json"] {
+        if !fs::symlink_metadata(dir.join(name))?.is_file() {
+            return Err(Error::other("incomplete HA node"));
+        }
+    }
+    Ok(super::wire::Endpoint {
+        path: dir.join("peer.sock"),
+        cluster: header.cluster,
+        node: header.node,
+        peer: header.peer,
+    })
+}
+
+fn read_binding(dir: &Path) -> Result<Binding> {
+    private_dir(dir)?;
+    let path = dir.join("state.json");
+    if !fs::symlink_metadata(&path)?.is_file() {
+        return Err(Error::other("invalid node binding file"));
+    }
+    let h: Binding = serde_json::from_reader(fs::File::open(path)?)?;
+    if h.ha_format != 1
+        || !label(&h.cluster)
+        || !label(&h.node)
+        || !label(&h.peer)
+        || h.node == h.peer
+    {
+        return Err(Error::other("invalid node binding"));
+    }
+    Ok(h)
+}
+
 /// 当前只开放已完成引导的无主仲裁器状态，换任入口随隔离控制器接入。
 pub fn serve(dir: &Path) -> Result<()> {
     let store = Store::open_existing(dir)?;
@@ -433,8 +470,7 @@ pub fn serve(dir: &Path) -> Result<()> {
         return Err(Error::other("bootstrap checkpoint mismatch"));
     }
     for (i, n) in cfg.nodes.iter().enumerate() {
-        private_dir(&n.dir)?;
-        let header: Binding = serde_json::from_reader(fs::File::open(n.dir.join("state.json"))?)?;
+        let header = read_binding(&n.dir)?;
         if header != m.binding(i)? {
             return Err(Error::other("node evidence differs from arbiter seed"));
         }

@@ -80,13 +80,60 @@ fn write_header(s: &mut UnixStream, h: &impl Serialize, end: Instant) -> Result<
     write_blob(s, &serde_json::to_vec(h)?, HEADER_LIMIT, end)
 }
 
+/// 单个备机的私有接收端点。集群、接收者与唯一发送者均取自节点引导绑定。
+/// 本机实验信任同一账户；连接线程只在整帧核验后把工作交给串行写入者。
+pub struct Endpoint {
+    pub(super) path: std::path::PathBuf,
+    pub(super) cluster: String,
+    pub(super) node: String,
+    pub(super) peer: String,
+}
+impl Endpoint {
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    fn check(&self, address: std::os::unix::net::SocketAddr, t: &Ticket) -> Result<()> {
+        if address.as_pathname() != Some(self.path())
+            || t.origin.cluster != self.cluster
+            || t.standby != self.node
+            || t.origin.owner.as_ref() != Some(&self.peer)
+        {
+            return Err(Error::other("replication endpoint identity mismatch"));
+        }
+        Ok(())
+    }
+    /// 在连接线程中运行。发送前核对已经连接的 Unix 端点，回执须匹配整张票据。
+    pub fn send(
+        &self,
+        s: &mut UnixStream,
+        t: &Ticket,
+        base: &[u8],
+        candidate: &[u8],
+    ) -> Result<Receipt> {
+        self.check(s.peer_addr()?, t)?;
+        send_stage(s, t, base, candidate)
+    }
+    /// expected 来自仲裁决定。persist 应重新检查该决定仍适用，再暂存并返回持久回执。
+    pub fn receive(
+        &self,
+        s: &mut UnixStream,
+        expected: &Ticket,
+        persist: impl FnOnce(&Ticket, &[u8], &[u8]) -> Result<Receipt>,
+    ) -> Result<()> {
+        let end = Instant::now() + IO_TIMEOUT;
+        self.check(s.local_addr()?, expected)?;
+        let (ticket, base, candidate) = read_stage(s, &self.peer, expected, end)?;
+        let receipt = persist(&ticket, &base, &candidate)?;
+        if receipt.ticket != ticket || receipt.node != self.node {
+            return Err(Error::other("invalid local stage receipt"));
+        }
+        write_receipt(s, &receipt, end)
+    }
+}
+
 /// 在已连接的绑定备机端点完成一次复制，回执必须匹配接收者和票据全文。
-pub fn send_stage(
-    s: &mut UnixStream,
-    t: &Ticket,
-    base: &[u8],
-    candidate: &[u8],
-) -> Result<Receipt> {
+fn send_stage(s: &mut UnixStream, t: &Ticket, base: &[u8], candidate: &[u8]) -> Result<Receipt> {
     let end = Instant::now() + IO_TIMEOUT;
     write_header(s, t, end)?;
     write_blob(s, base, IMAGE_LIMIT, end)?;
@@ -98,7 +145,7 @@ pub fn send_stage(
     Ok(receipt)
 }
 /// 连接线程在取得写入者之前读取并核验两份正文。peer 取自预先绑定的发送端。
-pub fn read_stage(
+fn read_stage(
     s: &mut UnixStream,
     peer: &str,
     expected: &Ticket,
@@ -120,7 +167,7 @@ pub fn read_stage(
     Ok((t, base, candidate))
 }
 /// 仅传递 Replica::stage 成功返回的持久回执，沿用接收连接的原截止时间。
-pub fn write_receipt(s: &mut UnixStream, receipt: &Receipt, end: Instant) -> Result<()> {
+fn write_receipt(s: &mut UnixStream, receipt: &Receipt, end: Instant) -> Result<()> {
     write_header(s, receipt, end)
 }
 
@@ -163,25 +210,58 @@ mod tests {
             seconds: 10,
             deadline_ms: 12345,
         };
-        let (mut client, mut server) = UnixStream::pair().unwrap();
-        thread::scope(|s| {
-            let worker = s.spawn(|| {
-                let end = Instant::now() + IO_TIMEOUT;
-                let (ticket, b, c) = read_stage(&mut server, "A", &t, end).unwrap();
-                assert_eq!((b, c), (base.clone(), next.clone()));
-                write_receipt(
-                    &mut server,
-                    &Receipt {
-                        ticket,
-                        node: "B".into(),
-                    },
-                    end,
-                )
-                .unwrap();
+        let dir = std::env::temp_dir().join(format!("rw{}", std::process::id()));
+        let mut replica = crate::ha::replica::Replica::create(
+            crate::store::Store::open(&dir).unwrap(),
+            "lab",
+            "B",
+            "A",
+            t.base,
+            &base,
+            1,
+        )
+        .unwrap();
+        let endpoint = Endpoint {
+            path: dir.join("peer.sock"),
+            cluster: "lab".into(),
+            node: "B".into(),
+            peer: "A".into(),
+        };
+        let listener = std::os::unix::net::UnixListener::bind(endpoint.path()).unwrap();
+        for damaged in [true, false] {
+            let mut client = UnixStream::connect(endpoint.path()).unwrap();
+            thread::scope(|s| {
+                let worker = s.spawn(|| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let result = endpoint
+                        .receive(&mut stream, &t, |ticket, b, c| replica.stage(ticket, b, c));
+                    assert_eq!(result.is_err(), damaged);
+                });
+                let payload = if damaged {
+                    base.as_slice()
+                } else {
+                    next.as_slice()
+                };
+                let result = endpoint.send(&mut client, &t, &base, payload);
+                if damaged {
+                    assert!(result.is_err())
+                } else {
+                    assert_eq!(result.unwrap().ticket, t)
+                }
+                worker.join().unwrap();
             });
-            assert_eq!(send_stage(&mut client, &t, &base, &next).unwrap().ticket, t);
-            worker.join().unwrap();
-        });
+            assert_eq!(replica.image(t.candidate).is_err(), damaged);
+        }
+        drop(replica);
+        let reopened = crate::ha::replica::Replica::open(
+            crate::store::Store::open_existing(&dir).unwrap(),
+            "lab",
+            "B",
+            "A",
+        )
+        .unwrap();
+        assert_eq!(reopened.image(t.candidate).unwrap(), next);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
