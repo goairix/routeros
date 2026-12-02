@@ -1,4 +1,13 @@
-//! 双栈静态路由的输入语义。写入集合始终属于主表。
+//! 管理 Linux 主路由表中的 IPv4 和 IPv6 静态路由，负责配置校验、内核写入和失败恢复。
+//!
+//! 配置服务通过 [`desired`] 计算期望的受管集合。省略 `routes` 会沿用已有集合，
+//! 显式空数组表示清空，非空数组给出完整集合。主表中以规范化的目的前缀和 metric 判断键冲突。
+//!
+//! [`linux::Linux`] 实现 [`Backend`]，在当前网络命名空间通过 iproute2 查询和修改路由。
+//! [`recovery::prepare`] 在写入前核对整批变更；同键已被外部路由占用时拒绝整批。
+//! [`recovery::rollback`] 按日志逐项核对内核条目和 [`Installed`] 记录的接口身份，
+//! 保留外部改写的条目并记录冲突，继续恢复其余可安全处理的条目。
+
 use crate::transaction::Config;
 use serde::{Deserialize, Serialize};
 use std::{
