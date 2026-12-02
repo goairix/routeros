@@ -1,7 +1,9 @@
 """通过私有套接字控制消息到达顺序，保留命名空间、邻居和内核计时器。"""
 import contextlib
 import json
+import os
 import signal
+from pathlib import Path
 import socket
 import struct
 import subprocess
@@ -448,6 +450,200 @@ def late_confirmation_reply_after_handover(lab):
     assert record(lab, "b", "ack")["phase"] == "confirmed"
     lab.pin(1)
     lab.probes(False)
+
+
+def unknown_confirmation(lab, durable):
+    st = result(commit(lab, "a", "uncertain", 4), True)
+    candidate_probes(lab, True)
+    monitor = Monitor(lab)
+    with intercept(lab.arb / "node-0.sock") as capture:
+        client = start_cli(lab, "a", "confirm", "42", "--request-id", "ack")
+        conn, _, response = capture(decision("ConfirmAs", "uncertain"), after=durable)
+        if durable:
+            assert json.loads(response)["Ok"]["record"]["phase"] == "confirmed"
+        lab.nodes["a"].send_signal(signal.SIGSTOP)
+        lab.stop(lab.server)
+        conn.shutdown(socket.SHUT_RDWR)
+        wait_deadline(st["deadline_ms"])
+        # 保持转发内核、探针端点与邻居存活，停的是管理进程。
+        lab.probes(False)
+        candidate_probes(lab, False)
+        assert lab.call("b", "status").returncode == 0
+        lab.stop(lab.nodes["a"])
+        result(client, False)
+    lab.start_node("a")
+    for _ in range(2):
+        assert not lab.status_of("a")["verified"]
+        assert lab.call("a", "route", "reconcile", check=False).returncode
+        assert lab.rows("a", V4) and lab.rows("a", V6)
+        lab.probes(False)
+
+    def deletions(text, route):
+        return [
+            line
+            for line in text.splitlines()
+            if "Deleted" in line and route["destination"] in line
+        ]
+
+    before = monitor.barrier(2)
+    assert all(not deletions(before, r) for r in (V4, V6))
+    lab.start()
+    lab.call("a", "route", "reconcile")
+    await_state(lab, "a", 42 if durable else 41)
+    r = record(lab, "a", "uncertain")
+    assert (
+        r["phase"] == ("confirmed" if durable else "expired")
+        and r["ticket"]["deadline_ms"] == st["deadline_ms"]
+    )
+    after = monitor.barrier(3)
+    assert all(bool(deletions(after, r)) != durable for r in (V4, V6))
+    lab.probes(True)
+    candidate_probes(lab, durable)
+
+
+def confirmation_durable_but_unanswered(lab):
+    unknown_confirmation(lab, True)
+
+
+def confirmation_never_delivered(lab):
+    unknown_confirmation(lab, False)
+
+
+def instrument_arbiter(lab):
+    # 仅对此次新起的仲裁进程使用测试库。其他节点、探针和宿主继续读取真实时钟。
+    so = lab.root / "arbiter-fault.so"
+    run(
+        "cc",
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-shared",
+        "-fPIC",
+        str(Path(__file__).with_name("arbiter_fault.c")),
+        "-o",
+        str(so),
+    )
+    lab.stop(lab.server)
+    lab.start(
+        env=dict(
+            os.environ,
+            LD_PRELOAD=str(so),
+            HA_LAB_ARBITER_DIR=str(lab.arb),
+            HA_LAB_WALL=str(lab.root / "wall"),
+            HA_LAB_CLOCK_HIT=str(lab.root / "clock.hit"),
+            HA_LAB_SYNC_ARM=str(lab.root / "arm"),
+            HA_LAB_SYNC_HIT=str(lab.root / "sync.hit"),
+        )
+    )
+    await_state(lab, "a", 41)
+
+
+def clock_boundary(lab, rewind):
+    instrument_arbiter(lab)
+    st = result(commit(lab, "a", "window", 4), True)
+    with intercept(lab.arb / "node-0.sock") as capture:
+        client = start_cli(lab, "a", "confirm", "42", "--request-id", "ack")
+        conn, raw, _ = capture(decision("ConfirmAs", "window"))
+        # 精确边界直接给仲裁进程 D；回拨场景保留真实 BOOTTIME 直到原窗口耗尽。
+        wall = st["deadline_ms"] - (60000 if rewind else 0)
+        (lab.root / "wall").write_text(str(wall))
+        if rewind:
+            sample = replay(lab, "Tick")["Ok"]
+            assert (
+                sample["record"]["phase"] == "pending"
+                and 0 < sample["remaining_ms"] <= 4000
+            )
+            wait_deadline(st["deadline_ms"])
+        rejected = exchange(lab.arb / "node-0.sock", raw)
+        assert "Err" in json.loads(rejected), rejected
+        assert (lab.root / "clock.hit").is_file()
+        conn.sendall(rejected)
+        result(client, False)
+    await_state(lab, "a", 41)
+    assert record(lab, "a", "window")["phase"] == "expired"
+    lab.probes(True)
+    candidate_probes(lab, False)
+
+
+def confirmation_at_exact_deadline(lab):
+    clock_boundary(lab, False)
+
+
+def wall_clock_rewinds_during_confirmation(lab):
+    clock_boundary(lab, True)
+
+
+def directory_sync_fails_after_rename(lab):
+    instrument_arbiter(lab)
+    witnesses = [(lab.root / n / "role-witness" / "ha-fence.json") for n in "ab"]
+    prior = [p.read_bytes() for p in witnesses]
+    (lab.root / "arm").touch()
+    error = result(commit(lab, "a", "io-error"), False)
+    assert "待核实" in error and (lab.root / "sync.hit").is_file(), error
+    disk = json.loads((lab.arb / "ha-authority.json").read_text())
+    assert any(
+        r["ticket"]["request"] == "io-error" and r["phase"] == "registered"
+        for r in disk["state"]["records"]
+    )
+    assert [p.read_bytes() for p in witnesses] == prior
+    assert "Err" in replay(lab, "Tick")
+    assert lab.cli("ha", "promote", "--node", "B", check=False).returncode
+    assert lab.status_of("b")["gate"] == "closed"
+    lab.probes(True)
+    candidate_probes(lab, False)
+    lab.stop(lab.server)
+    old = (lab.arb / "ha-authority.json").read_bytes()
+    restart = lab.cli("ha", "arbiter", check=False)
+    assert restart.returncode and "checkpoint" in restart.stderr, restart
+    assert (lab.arb / "ha-authority.json").read_bytes() == old
+
+
+def external_route_after_peer_receipt(lab):
+    with intercept(lab.arb / "node-0.sock") as capture:
+        client = commit(lab, "a", "drift-after-stage")
+        conn, raw, _ = capture(decision("Activate", "drift-after-stage"))
+        foreign = dict(V6, via="fd42:2::99")
+        lab.change("a", "add", foreign)
+        conn.sendall(exchange(lab.arb / "node-0.sock", raw))
+        result(client, False)
+    await_state(lab, "a", 41)
+    assert record(lab, "a", "drift-after-stage")["phase"] == "cancelled"
+    assert lab.rows("a", V6)[0]["gateway"] == foreign["via"]
+    assert not lab.rows("a", V4) and not lab.rows("b", V6)
+    assert not any(
+        r["managed"] for r in json.loads(lab.call("a", "route", "show").stdout)
+    )
+    lab.change("a", "del", foreign)
+    assert result(commit(lab, "a", "retry-drift"), True)["pending_id"] == 43
+    candidate_probes(lab, True)
+
+
+def delayed_time_sample(lab):
+    st = result(commit(lab, "a", "sample", 4), True)
+    events = Monitor(lab)
+    with intercept(lab.arb / "node-0.sock") as capture:
+        conn, _, reply = capture(
+            lambda q, r: q == {"decide": "Tick"}
+            and json.loads(r)["Ok"]["record"]["phase"] == "pending",
+            after=True,
+        )
+        # 延迟已生成的样本，并让随后的查询失败。即使暂时关门也不能提前撤下候选。
+        lab.stop(lab.server)
+        time.sleep(0.65)
+        conn.sendall(reply)
+        time.sleep(max(0, st["deadline_ms"] / 1000 - time.time() - 0.45))
+        snap = events.barrier(2)
+        assert time.time() * 1000 < st["deadline_ms"]
+        assert all(lab.rows("a", r) for r in (V4, V6))
+        assert not any(
+            "Deleted" in line and any(r["destination"] in line for r in (V4, V6))
+            for line in snap.splitlines()
+        )
+    await_state(lab, "a", 41)
+    assert time.time() * 1000 >= st["deadline_ms"]
+    lab.probes(True)
+    candidate_probes(lab, False)
 
 
 if __name__ == "__main__":

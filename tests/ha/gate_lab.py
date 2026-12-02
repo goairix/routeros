@@ -175,9 +175,9 @@ class Lab:
     def cli(self, *args, check=True):
         return run(CLI, "--state-dir", str(self.arb), *args, check=check)
 
-    def start(self):
+    def start(self, env=None):
         self.server = subprocess.Popen(
-            [CLI, "--state-dir", str(self.arb), "ha", "arbiter"]
+            [CLI, "--state-dir", str(self.arb), "ha", "arbiter"], env=env
         )
         self.stack.callback(self.stop, self.server)
         for _ in range(150):
