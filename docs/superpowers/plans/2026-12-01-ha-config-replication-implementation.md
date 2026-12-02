@@ -71,16 +71,27 @@ routeros --state-dir /tmp/routeros-lab-arb ha init --config cluster.json
 routeros --state-dir /tmp/routeros-lab-arb ha arbiter
 ```
 
-仲裁器在前台运行。在另一终端执行 `routeros --state-dir /tmp/routeros-lab-arb status` 可读取已确认版本、版本高水位和任期。初始任期为 0，`owner` 为 `null`。`ports` 记录拟由隔离控制器操作的业务对端，实际封锁与换任由任务 4 接入。原单机快照保存在各节点的 `ha-backup.json`，引导期间保持服务停写。
+仲裁器在前台运行。在另一终端执行 `routeros --state-dir /tmp/routeros-lab-arb status` 可读取已确认版本、版本高水位和任期。初始任期为 0，`owner` 为 `null`。`ports` 记录拟由隔离控制器操作的业务对端，上例省略了隔离命名空间，只启用状态查询。原单机快照保存在各节点的 `ha-backup.json`，引导期间保持服务停写。
 
 ## 任务 4　可独立于管理进程生效的 Linux 转发门禁
 
-新增 `src/ha/gate.rs` 和 `tests/linux_ha_gate.rs`。两条约束同时生效。实验仲裁器独占各路由器业务 veth 的**对端**，`fence(node: NodeId) -> io::Result<FenceProof>` 关闭该节点的全部业务端口并回读。节点在自己的命名空间管理候选的到期许可，管理连接使用独立 Unix socket。换任必须先取得旧主隔离证据，随后才持久授权新主。新主回读实际配置前保持本地转发关闭。
+节点门禁见 `src/ha/gate.rs`，隔离与换任见 `src/ha/gate/fence.rs` 和 `src/ha/bootstrap/control.rs`。两条约束同时生效。实验仲裁器独占各路由器业务 veth 的**对端**，隔离控制器先核对命名空间和 veth 对端身份，再关闭该节点的全部业务端口并回读。节点在自己的命名空间管理候选的到期许可，管理连接使用独立 Unix socket。换任必须先取得旧主隔离证据，随后才持久授权新主。新主回读实际配置前保持本地转发关闭。
 
-- [ ] 编写具名 Linux 用例 `paused_manager_stops_transit`、`old_owner_stays_isolated`。固定下一跳 MAC，分别观察 IPv4、IPv6 业务包。保持两个路由命名空间和端点存在，只暂停旧进程，测试到期及换任两种路径。
-- [ ] 在实验拓扑的 nftables `inet forward` 链中默认封锁双栈业务，仅持有独占资格的已确认配置可持续放行。候选许可用内核带超时的集合元素，包转发不续期。安装期间先关闭转发，回读许可剩余时间并计入采样和内核精度，证明不会晚于最早可能到期界限后再开放。若安装期间进程暂停导致预算不足则保持关闭。确认前不延长同一笔许可。实验拓扑关闭能绕过该链的快路径。[nftables 元素超时说明](https://wiki.nftables.org/wiki-nftables/index.php/Element_timeouts)
-- [ ] 用实验入口 `ha promote --node B` 向仲裁器请求换任，A、B 可互换。仲裁器先封锁并回读旧主的全部双栈业务路径。隔离失败则保留原任期。隔离后新任期落盘失败，两端保持封锁直至核实。返回的旧主以备机加载、关门并回读后才重接业务端口。仅断开节点间 socket 时，健康主机继续转发。未获隔离证据不能触发接管。自动故障检测和实际隔离设备另由 PVE 验收。
-- [ ] 在本地 Linux 隔离环境运行 `cargo test --locked --test linux_ha_gate -- --ignored --test-threads=1`。需看到具名用例执行、过期后两族业务均被挡住、独立管理端仍可达、旧主恢复运行也不能自行开放。能力不足时报出缺项，不允许写入宿主默认命名空间。自查后提交。
+- [x] 编写具名 Linux 用例 `paused_manager_stops_transit`、`old_owner_stays_isolated`。固定下一跳 MAC，分别观察 IPv4、IPv6 业务包。保持两个路由命名空间和端点存在，只暂停旧进程，测试到期及换任两种路径。
+- [x] 在实验拓扑的 nftables `inet forward` 链中默认封锁双栈业务，仅持有独占资格的已确认配置可持续放行。候选许可用内核带超时的集合元素，包转发不续期。安装期间先关闭转发，回读许可剩余时间并计入采样和内核精度，证明不会晚于最早可能到期界限后再开放。若安装期间进程暂停导致预算不足则保持关闭。确认前不延长同一笔许可。实验拓扑关闭能绕过该链的快路径。[nftables 元素超时说明](https://wiki.nftables.org/wiki-nftables/index.php/Element_timeouts)
+- [x] 用实验入口 `ha promote --node B` 向仲裁器请求换任，A、B 可互换。仲裁器先封锁并回读旧主的全部双栈业务路径。隔离失败则保留原任期。隔离后新任期落盘失败，两端保持封锁直至核实。返回的旧主以备机加载、关门并回读后才重接业务端口。仅断开节点间 socket 时，健康主机继续转发。未获隔离证据不能触发接管。自动故障检测和实际隔离设备另由 PVE 验收。
+- [x] 在本地 Linux 隔离环境运行 `cargo test --locked --test linux_ha_gate -- --ignored --test-threads=1`。需看到具名用例执行、过期后两族业务均被挡住、独立管理端仍可达、旧主恢复运行也不能自行开放。能力不足时报出缺项，不允许写入宿主默认命名空间。自查后提交。
+
+### 隔离实验的配置与操作
+
+在 Linux 实验环境预建三个独立的命名网络空间。首次执行 `ha init` 前，在上例的顶层填写 `"fence_netns": "lab-fence"`，为 A、B 分别填写 `"netns": "lab-a"` 和 `"netns": "lab-b"`。`ports` 列出隔离控制器空间中连接该节点的全部业务 veth 对端。节点使用专属 nftables 表，转发路径须经过内核 forward 链。测试夹具负责搭建两个 LAN/WAN 网段、两端探针和静态邻居。
+
+```sh
+routeros --state-dir /tmp/routeros-lab-arb ha promote --node B
+routeros --state-dir /tmp/routeros-lab-arb ha rejoin --node A
+```
+
+换任成功表示仲裁器已持久记录新任期并重接新主端口。本地门禁仍然关闭，节点须核实已应用的配置后才可放行。原主重新加入时也先关闭本地门禁，再以备机身份重接。两端的 `role-witness/ha-fence.json` 保存角色快照指纹和业务端口身份，仲裁器重启时核对两份证据。自动故障检测、PVE 隔离设备和业务恢复时间在后续验收。
 
 ## 任务 5　主机协调、限时确认和 CLI
 
@@ -120,3 +131,8 @@ routeros --state-dir /tmp/routeros-lab-arb ha arbiter
   - 自查修复两处恢复问题。已有引导记录时严格打开两端原锁；无主仲裁库在节点绑定前持久创建，已有节点备份时拒绝补建丢失的仲裁库。
   - macOS 的格式检查、严格 Clippy、构建及 42 个测试通过。Linux arm64 的 43 个默认测试和另行执行的 5 个隔离网络用例通过。新增 Linux 用例在原节点命名空间删除一条已确认路由引发引导拒绝，核对原快照保留，恢复内核条目后验证备机得到相同受管意图。
   - 本轮验证本机同账户复制和无主引导。节点常驻复制调度、实际转发门禁、PVE 业务接管时延分别在后续阶段验收。
+
+- **任务 4**　实现提交 `c503e2d`，自查修复 `069d8ea`。Linux arm64 隔离实验将两端邻居的下一跳 MAC 固定到被测节点，分别发送 IPv4、IPv6 ICMP。暂停管理进程跨过原期限后，两族均停止转发，仲裁管理套接字仍可用。显式换任后，旧主恢复并打开本地门禁，发往旧主的两族业务仍被外侧端口阻断。
+  - 自查补测了 800 毫秒候选窗口、安装期间暂停、旧版本许可及旧任期请求重放。仲裁落盘故障后，两端均维持隔离。已保存的角色证据缺失或与仲裁快照不一致时，重启拒绝继续换任并保留现场。
+  - 最终源码在 macOS 通过 43 个默认测试、格式检查、严格 Clippy、构建和文档构建。在 Linux 通过 44 个默认测试、严格 Clippy 及全部 7 个需显式执行的网络用例。其中 2 个验证门禁与换任，5 个覆盖既有静态路由。单机空闲客户端自动回滚用例在一次并行验证中超时，单独连跑三次及随后两次全量回归均通过，未定位该次超时的原因。
+  - 此处测试的是运行中的 Linux 内核及显式换任。节点配置提交、确认与门禁的集成由任务 5、6 接入，PVE 整机故障后的 TCP/UDP 会话及 1 秒恢复目标另行验收。
