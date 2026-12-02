@@ -465,6 +465,7 @@ impl Manager {
         };
         let mut next = self.state.clone();
         let records = next.routes.get_or_insert_with(|| Records {
+            addresses: None,
             context: context.clone(),
             format: 1,
             restore_queue: vec![],

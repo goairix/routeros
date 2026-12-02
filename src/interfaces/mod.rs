@@ -1,6 +1,6 @@
 //! 查询服务节点所在网络命名空间的接口和 IPv4/IPv6 地址。单机、主机和备机均从本机读取。
 //! 结果采用 iproute2 的 JSON 行格式，保留无地址接口、运行状态、链路标志及每个地址的前缀长度。
-//! 查询无需路由所有权记录，由管理连接线程执行。
+//! 只读查询无需所有权。address 校验配置意图，recovery 由持有命名空间写锁的协调器调用，保存并核对每次写入回执。
 
 pub mod address;
 
@@ -15,3 +15,5 @@ pub(crate) fn show(name: Option<&str>) -> Result<Vec<Value>> {
         None => iproute2::rows(&["-j", "address", "show"]),
     }
 }
+
+pub mod recovery;

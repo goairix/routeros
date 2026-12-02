@@ -639,3 +639,33 @@ fn address_plan_checks_live_ownership_without_writing() {
     }
     assert_eq!(lab.cli(&["status"])["confirmed_version"], 0);
 }
+
+#[test]
+#[ignore = "requires an isolated Linux network namespace"]
+fn address_receipts_protect_secondary_and_unacknowledged_write() {
+    use routeros::interfaces::{
+        address::Address,
+        recovery::{Records, Step},
+    };
+    if !isolated("address_receipts_protect_secondary_and_unacknowledged_write") {
+        return;
+    }
+    let _lab = Lab::new();
+    let address = Address {
+        dev: "wan0".into(),
+        cidr: "198.18.0.1/24".parse().unwrap(),
+    };
+    let mut j = Records::default().prepare(1, &[address], &[]).unwrap();
+    j.run(true, false, |_| Ok(()), || Ok(())).unwrap().unwrap();
+    j.verify().unwrap();
+    ip(&["addr", "add", "198.18.0.2/24", "dev", "wan0"]);
+    assert!(j.run(true, true, |_| Ok(()), || Ok(())).unwrap().is_err());
+    assert!(ip(&["addr", "show", "dev", "wan0"]).contains("198.18.0.2/24"));
+    ip(&["addr", "del", "198.18.0.2/24", "dev", "wan0"]);
+    j.changes[0].step = Step::Writing;
+    assert!(j.run(true, true, |_| Ok(()), || Ok(())).unwrap().is_err());
+    assert!(ip(&["addr", "show", "dev", "wan0"]).contains("198.18.0.1/24"));
+    j.changes[0].step = Step::Applied;
+    j.run(true, true, |_| Ok(()), || Ok(())).unwrap().unwrap();
+    assert!(!ip(&["addr", "show", "dev", "wan0"]).contains("198.18.0.1/24"));
+}

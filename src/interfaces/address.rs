@@ -65,6 +65,17 @@ pub struct Address {
     pub cidr: Prefix,
 }
 
+pub(crate) fn validate_device(dev: &str) -> Result<()> {
+    if dev.is_empty()
+        || dev.len() > 15
+        || dev.contains(['/', ':'])
+        || dev.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(Error::other("invalid address interface name"));
+    }
+    Ok(())
+}
+
 /// 一份完整的期望清单。空集合可表达撤销，缺少必填字段不等同于空集合。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -109,13 +120,7 @@ impl Intent {
         }
         let mut keys = BTreeSet::new();
         for a in self.nodes.values().flatten().chain(&self.vip) {
-            if a.dev.is_empty()
-                || a.dev.len() > 15
-                || a.dev.contains(['/', ':'])
-                || a.dev.chars().any(|c| c.is_whitespace() || c.is_control())
-            {
-                return Err(Error::other("invalid address interface name"));
-            }
+            validate_device(&a.dev)?;
             if !keys.insert(a.cidr.ip) {
                 return Err(Error::other(format!(
                     "duplicate interface IP {}",

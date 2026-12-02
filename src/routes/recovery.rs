@@ -8,6 +8,8 @@ use std::io::{Error, Result};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Records {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addresses: Option<crate::interfaces::recovery::Records>,
     pub format: u8,
     pub context: linux::Context,
     /// 主机重启后尚未重装的已确认条目；只有目标空闲且网卡身份吻合时继续。
@@ -28,6 +30,9 @@ impl Records {
                 }
             }
             Ok(())
+        }
+        if let Some(a) = &self.addresses {
+            a.validate()?;
         }
         valid_set(&self.owned)?;
         valid_set(&self.restore_queue)?;
