@@ -49,3 +49,42 @@ fn wan_probe_binding() {
             .success()
     );
 }
+
+#[test]
+#[ignore = "requires isolated Linux network namespaces"]
+fn wan_dataplane() {
+    assert!(
+        Command::new("unshare")
+            .args([
+                "--mount",
+                "--net",
+                "--propagation",
+                "private",
+                "python3",
+                "-B",
+                "tests/wan/lab.py"
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .arg("dataplane")
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+#[ignore = "called inside the WAN lab namespace"]
+fn wan_install_sample() {
+    let Ok(raw) = std::env::var("WAN_NODE") else {
+        return;
+    };
+    let node: routeros::wan::Node = serde_json::from_str(&raw).unwrap();
+    let exits: [[bool; 2]; 2] = serde_json::from_str(&std::env::var("WAN_EXITS").unwrap()).unwrap();
+    let before: routeros::wan::linux::Plane = serde_json::from_slice(
+        &std::fs::read("/tmp/wan-plane.json").unwrap_or_else(|_| b"{}".to_vec()),
+    )
+    .unwrap();
+    let after = routeros::wan::linux::Plane::build(&node, exits).unwrap();
+    routeros::wan::linux::transition(&before, &after, false).unwrap();
+    std::fs::write("/tmp/wan-plane.json", serde_json::to_vec(&after).unwrap()).unwrap();
+}
