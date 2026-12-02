@@ -65,7 +65,7 @@ pub struct Address {
     pub cidr: Prefix,
 }
 
-pub(crate) fn validate_device(dev: &str) -> Result<()> {
+pub fn validate_device(dev: &str) -> Result<()> {
     if dev.is_empty()
         || dev.len() > 15
         || dev.contains(['/', ':'])
@@ -95,6 +95,14 @@ impl Default for Intent {
     }
 }
 impl Intent {
+    /// 集合顺序不影响草稿差异；未配置地址的节点和空数组具有相同语义。
+    pub fn canonicalize(&mut self) {
+        self.nodes.retain(|_, entries| !entries.is_empty());
+        for entries in self.nodes.values_mut() {
+            entries.sort();
+        }
+        self.vip.sort();
+    }
     pub fn parse(config: &Config) -> Result<Self> {
         serde_json::from_str(
             config

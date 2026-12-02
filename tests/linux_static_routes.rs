@@ -775,3 +775,37 @@ fn address_duplicate_ipv6_never_becomes_pending() {
     assert!(!ip(&["addr", "show", "dev", "dad0"]).contains("2001:db8:d::1"));
     assert!(lab.cli(&["status"])["pending_id"].is_null());
 }
+
+#[test]
+#[ignore = "requires private Linux network namespaces"]
+fn address_shell_and_file_share_ownership() {
+    use std::{io::Write, process::Stdio};
+    if !isolated("address_shell_and_file_share_ownership") {
+        return;
+    }
+    let lab = Lab::new();
+    let mut child = lab
+        .cmd()
+        .arg("shell")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"configure\nset interfaces wan0 address 198.18.0.19/24\ncommit --confirm-within 15s\nconfirm 1\n").unwrap();
+    good(child.wait_with_output().unwrap());
+    assert!(ip(&["addr", "show", "dev", "wan0"]).contains("198.18.0.19/24"));
+    good(
+        lab.commit_cmd(json!({"site":"old"}), "15s")
+            .output()
+            .unwrap(),
+    );
+    lab.cli(&["confirm", "2"]);
+    assert!(ip(&["addr", "show", "dev", "wan0"]).contains("198.18.0.19/24"));
+    good(
+        lab.commit_cmd(address_config(&[], vec![]), "15s")
+            .output()
+            .unwrap(),
+    );
+    lab.cli(&["confirm", "3"]);
+    assert!(!ip(&["addr", "show", "dev", "wan0"]).contains("198.18.0.19/24"));
+}

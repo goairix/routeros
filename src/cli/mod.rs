@@ -1,4 +1,4 @@
-//! VyOS 风格的静态路由编辑终端。每个 shell 在内存中保存自己的配置基线和草稿。
+//! VyOS 风格的路由与接口地址编辑终端。每个 shell 在内存中保存自己的配置基线和草稿。
 //! 交互终端按当前模式补全命令，管道按完整命令逐行执行。
 //! 运行态查询与提交走 Unix socket。服务端负责核对版本、任期和内核所有权，并执行限时回滚。
 
@@ -7,6 +7,7 @@ mod completion;
 use crate::{call_cli, parse_seconds};
 use completion::{Commands, SET_DIRECT, SET_VIA};
 use routeros::{
+    interfaces::address::{Address, Intent},
     routes::Route,
     service::{self, EditBase, Request, RouteDraft},
 };
@@ -24,26 +25,69 @@ struct Draft {
     base: EditBase,
     original: Routes,
     current: Routes,
+    original_addresses: Intent,
+    addresses: Intent,
 }
 
 impl Draft {
     fn open(dir: &Path) -> Result<Self> {
-        let draft: RouteDraft = serde_json::from_value(service::call(dir, Request::EditRoutes)?)?;
+        let draft: RouteDraft = serde_json::from_value(service::call(dir, Request::EditConfig)?)?;
         let original: Routes = draft
             .routes
             .into_iter()
             .map(|r| ((r.destination.clone(), r.metric), r))
             .collect();
+        let mut addresses = draft.addresses.unwrap_or_default();
+        addresses.canonicalize();
         Ok(Self {
+            original_addresses: addresses.clone(),
+            addresses,
             base: draft.base,
             current: original.clone(),
             original,
         })
     }
 
+    fn changed(&self) -> bool {
+        self.original != self.current || self.original_addresses != self.addresses
+    }
+    /// 只在合法的配置路径上改草稿；最终归属和冲突由服务端以当前部署再次校验。
+    fn edit_address(&mut self, set: bool, path: &[&str]) -> Result<()> {
+        let ha = self.base.role.is_some();
+        let (node, dev, cidr) = match path {
+            ["interfaces", dev, "address", ip] if !ha => (Some("local"), *dev, *ip),
+            ["nodes", id, "interfaces", dev, "address", ip] if ha => (Some(*id), *dev, *ip),
+            ["ha", "virtual-address", ip, "dev", dev] if ha => (None, *dev, *ip),
+            _ => return Err(Error::other("地址路径与部署模式不符，输入 set ? 查看语法")),
+        };
+        let a = Address {
+            dev: dev.into(),
+            cidr: cidr.parse()?,
+        };
+        routeros::interfaces::address::validate_device(dev)?;
+        let mut next = self.addresses.clone();
+        let entries = match node {
+            Some(n) => next.nodes.entry(n.into()).or_default(),
+            None => &mut next.vip,
+        };
+        if set {
+            if !entries.contains(&a) {
+                entries.push(a);
+            }
+        } else {
+            let pos = entries
+                .iter()
+                .position(|v| *v == a)
+                .ok_or_else(|| Error::other("草稿中没有这个受管地址"))?;
+            entries.remove(pos);
+        }
+        next.canonicalize();
+        self.addresses = next;
+        Ok(())
+    }
     /// 替换同键的出口、下一跳时分别展示旧、新两行，其他 metric 的条目独立比较。
     fn compare(&self, out: &mut impl Write) -> Result<()> {
-        if self.original == self.current {
+        if !self.changed() {
             return writeln!(out, "没有未提交的变更");
         }
         for (sign, from, to) in [
@@ -64,16 +108,47 @@ impl Draft {
                 }
             }
         }
+        for (sign, from, to) in [
+            ("-", &self.original_addresses, &self.addresses),
+            ("+", &self.addresses, &self.original_addresses),
+        ] {
+            for (node, entries) in &from.nodes {
+                for a in entries
+                    .iter()
+                    .filter(|a| !to.node_addresses(node).contains(a))
+                {
+                    write!(out, "{sign} set ")?;
+                    if self.base.role.is_some() {
+                        write!(out, "nodes {} ", node.escape_debug())?;
+                    }
+                    writeln!(
+                        out,
+                        "interfaces {} address {}",
+                        a.dev.escape_debug(),
+                        a.cidr
+                    )?;
+                }
+            }
+            for a in from.vip.iter().filter(|a| !to.vip.contains(a)) {
+                writeln!(
+                    out,
+                    "{sign} set ha virtual-address {} dev {}",
+                    a.cidr,
+                    a.dev.escape_debug()
+                )?;
+            }
+        }
         Ok(())
     }
 
     fn commit(&mut self, dir: &Path, window: &str, out: &mut impl Write) -> Result<()> {
         let seconds = parse_seconds(window)?;
-        if self.current == self.original {
+        if !self.changed() {
             return Err(Error::other("没有未提交的变更"));
         }
         let draft = RouteDraft {
             base: self.base.clone(),
+            addresses: (self.original_addresses != self.addresses).then(|| self.addresses.clone()),
             routes: self.current.values().cloned().collect(),
         };
         let reply = call_cli(
@@ -94,6 +169,7 @@ impl Draft {
         // 若本次变更超时，后续编辑仍绑定该版本，服务会要求重新读取已回滚的基线。
         self.base.version = id;
         self.original.clone_from(&self.current);
+        self.original_addresses.clone_from(&self.addresses);
         writeln!(out, "待确认版本 {id}，截止时间 {deadline}（Unix 毫秒）")
     }
 }
@@ -163,7 +239,7 @@ fn command(
     match words {
         [] => {}
         ["exit"] => {
-            if draft.as_ref().is_some_and(|d| d.original != d.current) {
+            if draft.as_ref().is_some_and(Draft::changed) {
                 return Err(Error::other("草稿有未提交的变更，请先 commit 或 discard"));
             }
             return Ok(draft.take().is_none());
@@ -211,6 +287,11 @@ fn command(
                     if d.current.remove(&key).is_none() {
                         return Err(Error::other("草稿中没有这条受管路由"));
                     }
+                }
+                [op @ ("set" | "delete"), path @ ..]
+                    if matches!(path.first(), Some(&("interfaces" | "nodes" | "ha"))) =>
+                {
+                    d.edit_address(*op == "set", path)?
                 }
                 ["compare"] => d.compare(out)?,
                 ["discard"] => *d = Draft::open(dir)?,

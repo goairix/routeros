@@ -29,6 +29,12 @@ pub(super) const SET_VIA: &str = "set routing static PREFIX metric N via ADDRESS
 const CONFIGURATION: &[&str] = &[
     SET_DIRECT,
     SET_VIA,
+    "set interfaces INTERFACE address CIDR",
+    "set nodes NODE interfaces INTERFACE address CIDR",
+    "set ha virtual-address CIDR dev INTERFACE",
+    "delete interfaces INTERFACE address CIDR",
+    "delete nodes NODE interfaces INTERFACE address CIDR",
+    "delete ha virtual-address CIDR dev INTERFACE",
     "delete routing static PREFIX metric N",
     "compare",
     "commit --confirm-within SECONDSs",

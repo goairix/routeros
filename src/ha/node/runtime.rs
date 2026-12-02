@@ -212,7 +212,8 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
             (&members.0, &members.1),
             |r| match r {
                 Request::Status => node.status(None),
-                Request::EditRoutes => node.edit_routes(),
+                Request::EditRoutes => node.edit_routes(false),
+                Request::EditConfig => node.edit_routes(true),
                 Request::CommitRoutes {
                     draft,
                     seconds,

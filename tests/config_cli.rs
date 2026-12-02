@@ -319,6 +319,24 @@ fn shell_edits_private_normalized_routes_and_stops_on_script_errors() {
             .unwrap();
         child.wait_with_output().unwrap()
     };
+    let addresses = shell(
+        "configure\nset interfaces wan0 address 2001:0db8::9/64\ncompare\ndelete interfaces wan0 address 2001:db8::9/64\ncompare\nexit\n",
+    );
+    assert!(
+        addresses.status.success(),
+        "{}",
+        String::from_utf8_lossy(&addresses.stderr)
+    );
+    let output = String::from_utf8(addresses.stdout).unwrap();
+    assert!(
+        output.contains("+ set interfaces wan0 address 2001:db8::9/64")
+            && output.contains("没有未提交的变更")
+    );
+    assert!(
+        !shell("configure\nset ha virtual-address 198.18.0.1/32 dev wan0\n")
+            .status
+            .success()
+    );
     let out = shell(
         "configure\nset routing static 2001:0db8:9::/64 metric 0 via fe80::1 dev wan0\nset routing static 2001:db8:9::/64 metric 5 dev wan1\ncompare\ndelete routing static 2001:0db8:9::/64 metric 0\ncompare\ndiscard\ncompare\n",
     );

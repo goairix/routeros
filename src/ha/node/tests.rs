@@ -365,7 +365,7 @@ fn earliest_boundary_closes_gate_without_early_rollback() {
 fn route_draft_binds_original_term_and_request_body() {
     let mut lab = Lab::new();
     let n = &mut lab.node;
-    let old: RouteDraft = serde_json::from_value(n.edit_routes().unwrap()).unwrap();
+    let old: RouteDraft = serde_json::from_value(n.edit_routes(false).unwrap()).unwrap();
     let mut role = old.base.role.clone().unwrap();
     for owner in ["B", "A"] {
         role =
@@ -376,7 +376,7 @@ fn route_draft_binds_original_term_and_request_body() {
             .unwrap()
             .role;
     }
-    let fresh: RouteDraft = serde_json::from_value(n.edit_routes().unwrap()).unwrap();
+    let fresh: RouteDraft = serde_json::from_value(n.edit_routes(false).unwrap()).unwrap();
     assert_eq!(old.base.version, fresh.base.version);
     assert_ne!(old.base.role, fresh.base.role);
     assert!(

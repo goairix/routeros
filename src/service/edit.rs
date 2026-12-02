@@ -1,4 +1,4 @@
-//! 路由编辑协议。客户端只替换受管路由集合，服务在原配置上合并，保留未知 JSON 字段及数值精度。
+//! 路由编辑协议。客户端可替换受管路由及显式编辑的地址集合，服务在原配置上合并，保留未知 JSON 字段及数值精度。
 use crate::{
     ha::authority::Role,
     routes::{Route, normalize_routes},
@@ -32,9 +32,18 @@ impl EditBase {
 pub struct RouteDraft {
     pub base: EditBase,
     pub routes: Vec<Route>,
+    /// 缺省时不解释历史配置中的同名字段，旧客户端也可继续只编辑路由。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addresses: Option<crate::interfaces::address::Intent>,
 }
 impl RouteDraft {
     pub(crate) fn merge(mut self, mut config: Config) -> Result<Config> {
+        if let Some(a) = self.addresses {
+            config.insert(
+                crate::interfaces::address::KEY.into(),
+                serde_json::value::to_raw_value(&a)?,
+            );
+        }
         normalize_routes(&mut self.routes)?;
         config.insert(
             "routes".into(),

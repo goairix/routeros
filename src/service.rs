@@ -71,6 +71,8 @@ pub enum Request {
     },
     /// 读取同一份已确认配置的版本、角色和受管路由。不会把未受管的历史 JSON 当作路由。
     EditRoutes,
+    /// 返回同一版本的路由与受管地址，旧编辑协议保留原响应形状。
+    EditConfig,
     /// 合并草稿前在串行写入者内检查基线。双机请求还须携带用于追查结果的标识。
     CommitRoutes {
         draft: RouteDraft,
@@ -695,7 +697,7 @@ impl Manager {
     fn handle(&mut self, req: Request) -> Result<Reply> {
         let now = wall_ms()?;
         self.expire(now)?;
-        let explicit_addresses =
+        let mut explicit_addresses =
             matches!(&req,Request::Commit{config,..} if config.contains_key(address::KEY));
         let req = match req {
             Request::AddressCheck { config } => {
@@ -710,7 +712,20 @@ impl Manager {
                         .unwrap_or_default(),
                 ));
             }
-            Request::EditRoutes => {
+            Request::EditRoutes | Request::EditConfig => {
+                let mut intent = AddressIntent::default();
+                if let Some(a) = self
+                    .state
+                    .routes
+                    .as_ref()
+                    .and_then(|r| r.addresses.as_ref())
+                    && !a.owned.is_empty()
+                {
+                    intent.nodes.insert(
+                        "local".into(),
+                        a.owned.iter().map(|i| i.address.clone()).collect(),
+                    );
+                }
                 let routes = self
                     .state
                     .routes
@@ -724,6 +739,7 @@ impl Manager {
                         role: None,
                     },
                     routes,
+                    addresses: matches!(req, Request::EditConfig).then_some(intent),
                 })?));
             }
             Request::CommitRoutes {
@@ -735,6 +751,7 @@ impl Manager {
                     return Ok(Reply::Err("HA request sent to standalone service".into()));
                 }
                 // 同一轮 handle 内比较基线并走原提交流程，中间没有其他写入者。
+                explicit_addresses = draft.addresses.is_some();
                 let config = draft
                     .base
                     .check(self.state.confirmed.id, None)
@@ -865,6 +882,7 @@ impl Manager {
         let mut candidate = self.state.clone();
         let update = match req {
             Request::EditRoutes
+            | Request::EditConfig
             | Request::CommitRoutes { .. }
             | Request::Status
             | Request::AddressCheck { .. }

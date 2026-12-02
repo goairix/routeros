@@ -683,7 +683,7 @@ impl<P: Peers> Node<P> {
         }
         Ok(self.request_view(id, record, "recorded"))
     }
-    fn edit_routes(&mut self) -> Result<Value> {
+    fn edit_routes(&mut self, addresses: bool) -> Result<Value> {
         let d = self.sample()?;
         self.owner(&d)?;
         let image = ConfigImage::decode(lock(&self.replica)?.image(d.confirmed)?)?;
@@ -693,13 +693,15 @@ impl<P: Peers> Node<P> {
                 role: Some(d.role),
             },
             routes: image.managed,
+            addresses: addresses.then(Default::default),
         })?)
     }
     fn commit(&mut self, id: &str, proposal: Proposal, seconds: u64) -> Result<Value> {
         if !valid_request_id(id) {
             return Err(err("invalid request ID"));
         }
-        if matches!(&proposal,Proposal::File(config) if config.contains_key(crate::interfaces::address::KEY))
+        if matches!(&proposal,Proposal::Routes(d) if d.addresses.is_some())
+            || matches!(&proposal,Proposal::File(config) if config.contains_key(crate::interfaces::address::KEY))
         {
             return Err(err(
                 "interface address writes require the HA address executor",
