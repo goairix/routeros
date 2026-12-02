@@ -38,6 +38,9 @@ pub struct ConfigImage {
     /// 经过校验的逐节点协议目标；FRR 绑定和写入回执只能由各节点自行建立。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocols: Option<Nodes>,
+    /// 格式 4 只复制逐节点 eBGP 意图，发布许可留在本机。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bgp: Option<crate::protocols::bgp::Nodes>,
 }
 
 impl ConfigImage {
@@ -56,8 +59,17 @@ impl ConfigImage {
     pub fn encode_full(
         config: &Config,
         managed: &[Route],
+        addresses: Option<crate::interfaces::address::Intent>,
+        protocols: Option<Nodes>,
+    ) -> Result<Vec<u8>> {
+        Self::encode_protocols(config, managed, addresses, protocols, None)
+    }
+    fn encode_protocols(
+        config: &Config,
+        managed: &[Route],
         mut addresses: Option<crate::interfaces::address::Intent>,
         protocols: Option<Nodes>,
+        bgp: Option<crate::protocols::bgp::Nodes>,
     ) -> Result<Vec<u8>> {
         if let Some(a) = &mut addresses {
             a.canonicalize();
@@ -66,7 +78,9 @@ impl ConfigImage {
         normalize_routes(&mut managed)?;
         managed.sort_by(|a, b| a.key().cmp(&b.key()));
         Ok(serde_json::to_vec(&Self {
-            format: if protocols.is_some() {
+            format: if bgp.is_some() {
+                4
+            } else if protocols.is_some() {
                 3
             } else if addresses.is_some() {
                 2
@@ -74,6 +88,7 @@ impl ConfigImage {
                 1
             },
             protocols,
+            bgp,
             addresses,
             config: config.clone(),
             managed,
@@ -97,14 +112,50 @@ impl ConfigImage {
         if !explicit {
             return Ok(self.protocols.clone());
         }
-        crate::protocols::guard_bgp(config)?;
+        let raw = config
+            .get("protocols")
+            .ok_or_else(|| Error::other("missing protocol patch"))?;
+        let Some(input) = crate::protocols::Patch::parse(raw)?.ospf_config()? else {
+            return Ok(self.protocols.clone());
+        };
         Ok(Some(ospf::desired(
-            config,
+            &input,
             &self.protocols.clone().unwrap_or_default(),
             members,
         )?))
     }
+    fn resolve_bgp(
+        &self,
+        config: &Config,
+        explicit: bool,
+        members: &[&str],
+    ) -> Result<Option<crate::protocols::bgp::Nodes>> {
+        if explicit
+            && let Some(raw) = config.get("protocols")
+            && crate::protocols::Patch::parse(raw)?.has_bgp()
+        {
+            return Ok(Some(crate::protocols::bgp::desired(
+                config,
+                &self.bgp.clone().unwrap_or_default(),
+                members,
+            )?));
+        }
+        Ok(self.bgp.clone())
+    }
+    fn local_bgp(&self, node: &str) -> Option<&crate::protocols::bgp::Instance> {
+        self.bgp.as_ref()?.get(node)
+    }
     fn validate_members(&self, node: &str, peer: &str) -> Result<()> {
+        if let Some(nodes) = &self.bgp {
+            let mut ids = std::collections::BTreeSet::new();
+            for (n, i) in nodes {
+                let mut normalized = i.clone();
+                normalized.normalize()?;
+                if (n != node && n != peer) || normalized != *i || !ids.insert(i.router_id) {
+                    return Err(Error::other("invalid BGP image node or instance"));
+                }
+            }
+        }
         if let Some(a) = &self.addresses {
             a.validate(node, Some(peer))?;
         }
@@ -137,7 +188,9 @@ impl ConfigImage {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let image: Self = serde_json::from_slice(bytes)?;
         if image.format
-            != if image.protocols.is_some() {
+            != if image.bgp.is_some() {
+                4
+            } else if image.protocols.is_some() {
                 3
             } else if image.addresses.is_some() {
                 2
@@ -190,6 +243,28 @@ mod tests {
         assert_eq!(
             old,
             ConfigImage::encode_full(&config, &[], None, None).unwrap()
+        );
+    }
+    #[test]
+    fn ebgp_ha_image_preserves_legacy_and_checks_node_identity() {
+        let config: Config=serde_json::from_value(serde_json::json!({"protocols":{"format":1,"nodes":{"A":{"bgp":{"local_as":65001,"router_id":"192.0.2.1","neighbors":[]}}}}})).unwrap();
+        let old = ConfigImage::encode(&config, &[]).unwrap();
+        let base = ConfigImage::decode(&old).unwrap();
+        assert!(
+            base.resolve_bgp(&config, false, &["A", "B"])
+                .unwrap()
+                .is_none()
+        );
+        let bgp = base.resolve_bgp(&config, true, &["A", "B"]).unwrap();
+        let bytes = ConfigImage::encode_protocols(&config, &[], None, None, bgp).unwrap();
+        let image = ConfigImage::decode(&bytes).unwrap();
+        assert_eq!(image.format, 4);
+        image.validate_members("B", "A").unwrap();
+        assert!(image.validate_members("B", "C").is_err());
+        assert_ne!(digest(&old), digest(&bytes));
+        assert_eq!(
+            old,
+            ConfigImage::encode_protocols(&config, &[], None, None, None).unwrap()
         );
     }
     #[test]

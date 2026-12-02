@@ -38,16 +38,6 @@ impl Patch {
     }
 }
 
-/// 执行器未接通的入口必须在版本分配之前拒绝显式协议提交。
-pub(crate) fn guard_bgp(config: &Config) -> Result<()> {
-    if let Some(raw) = config.get("protocols")
-        && Patch::parse(raw)?.has_bgp()
-    {
-        return Err(Error::other("eBGP backend not enabled"));
-    }
-    Ok(())
-}
-
 impl Patch {
     /// 将混合文件交给既有 OSPF 模型前取出 BGP 条目；无 BGP 的旧信封保持原有语义。
     pub(crate) fn ospf_config(mut self) -> Result<Option<Config>> {

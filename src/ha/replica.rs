@@ -278,6 +278,16 @@ impl Replica {
             {
                 return Err(Error::other("OSPF image differs from submitted intent"));
             }
+            if base.bgp != candidate.bgp
+                && (!candidate.config.contains_key("protocols")
+                    || base.resolve_bgp(
+                        &candidate.config,
+                        true,
+                        &[&self.state.node, &self.state.peer],
+                    )? != candidate.bgp)
+            {
+                return Err(Error::other("BGP image differs from submitted intent"));
+            }
             let mut next = self.state.clone();
             next.term = t.origin.term;
             next.high_water = t.candidate.version;

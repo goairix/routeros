@@ -34,6 +34,9 @@ pub(super) fn preflight(
     candidate: &ConfigImage,
     node: &str,
 ) -> Result<()> {
+    if candidate.local_bgp(node).is_some() || base.local_bgp(node).is_some() {
+        return Err(err("HA eBGP session gate required"));
+    }
     let want = candidate.local_protocols(node);
     if r.ospf.is_none() && want.is_empty() && base.local_protocols(node).is_empty() {
         return Ok(());

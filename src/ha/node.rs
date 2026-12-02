@@ -746,7 +746,7 @@ impl<P: Peers> Node<P> {
         }
         Ok(self.request_view(id, record, "recorded"))
     }
-    fn edit_routes(&mut self, addresses: bool, protocols: bool) -> Result<Value> {
+    fn edit_routes(&mut self, addresses: bool, protocols: bool, bgp: bool) -> Result<Value> {
         let d = self.sample()?;
         self.owner(&d)?;
         let image = ConfigImage::decode(lock(&self.replica)?.image(d.confirmed)?)?;
@@ -755,8 +755,15 @@ impl<P: Peers> Node<P> {
                 version: d.confirmed.version,
                 role: Some(d.role),
             },
-            protocols: protocols
-                .then(|| json!({"format":1,"nodes": image.protocols.unwrap_or_default()})),
+            protocols: protocols.then(|| {
+                let mut nodes = json!(image.protocols.unwrap_or_default());
+                if bgp && let Some(all) = image.bgp {
+                    for (n, i) in all {
+                        nodes[n]["bgp"] = json!(i);
+                    }
+                }
+                json!({"format":1,"nodes":nodes})
+            }),
             routes: image.managed,
             addresses: addresses.then(|| image.addresses.unwrap_or_default()),
         })?)
@@ -808,8 +815,10 @@ impl<P: Peers> Node<P> {
                         explicit,
                         &[&self.name, replica.peer()],
                     )?;
-                    if digest(&ConfigImage::encode_full(
-                        &config, &managed, addr, protocols,
+                    let bgp =
+                        baseline.resolve_bgp(&config, explicit, &[&self.name, replica.peer()])?;
+                    if digest(&ConfigImage::encode_protocols(
+                        &config, &managed, addr, protocols, bgp,
                     )?) != r.ticket.candidate.digest
                     {
                         return Err(err("request parameters differ"));
@@ -874,8 +883,16 @@ impl<P: Peers> Node<P> {
             explicit,
             &[&self.name, lock(&self.replica)?.peer()],
         )?;
-        let bytes = ConfigImage::encode_full(&config, &want, addresses, protocols)?;
+        let bgp = baseline.resolve_bgp(
+            &config,
+            explicit,
+            &[&self.name, lock(&self.replica)?.peer()],
+        )?;
+        let bytes = ConfigImage::encode_protocols(&config, &want, addresses, protocols, bgp)?;
         let candidate = ConfigImage::decode(&bytes)?;
+        if self.log.routes.is_none() && candidate.bgp.is_some() {
+            return Err(err("HA eBGP requires node ownership receipts"));
+        }
         if let Some(r) = &self.log.routes {
             routes::verify_addresses(
                 r,

@@ -255,9 +255,10 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
             }
             match r {
                 Request::Status => node.status(None),
-                Request::EditRoutes => node.edit_routes(false, false),
-                Request::EditConfig => node.edit_routes(true, false),
-                Request::EditAll | Request::EditProtocols => node.edit_routes(true, true),
+                Request::EditRoutes => node.edit_routes(false, false, false),
+                Request::EditConfig => node.edit_routes(true, false, false),
+                Request::EditAll => node.edit_routes(true, true, false),
+                Request::EditProtocols => node.edit_routes(true, true, true),
                 Request::BgpShow { .. } => Err(err("no managed HA BGP neighbor")),
                 Request::CommitRoutes {
                     draft,
