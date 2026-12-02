@@ -18,6 +18,7 @@ routeros/
 │   ├── service.rs                   # Unix socket 服务、请求处理和配置写入调度
 │   ├── service/edit.rs              # 草稿基线校验与配置合并
 │   ├── service/protocols.rs         # 单机协议预检、提交、恢复与状态查询
+│   ├── service/wan.rs               # 单机线路预检与同版本的写入、回滚
 │   ├── transaction.rs               # 配置版本、限时确认和超时回滚
 │   ├── store.rs                     # 状态目录锁、快照读写和原子替换
 │   ├── iproute2.rs                  # 在节点网络命名空间执行有时限的 ip 命令
@@ -35,17 +36,20 @@ routeros/
 │   │   ├── wire.rs                  # 节点间消息与配置传输
 │   │   ├── gate.rs                  # Linux 双栈转发门禁与候选许可到期
 │   │   ├── gate/bgp.rs              # 受管 TCP/179 双向隔离与限时许可回读
+│   │   ├── gate/wan.rs              # HA 门禁核对受管分类器的 hook、动作与标记位
 │   │   ├── gate/fence.rs            # 仲裁侧业务端口隔离、身份核对与重接
 │   │   ├── node.rs                  # 提交、确认、超时回滚与请求状态查询
 │   │   └── node/
 │   │       ├── runtime.rs           # 绑定节点命名空间、门禁和复制通道
 │   │       ├── routes.rs            # 双端预检、本机逐键应用、回读与恢复
 │   │       ├── bgp.rs               # 主备发布顺序、连接复位与任期核验
+│   │       ├── wan.rs               # 双端预检、节点本地选路及探测
 │   │       ├── protocols.rs         # 按本机任期推进 FRR 写入、回读与回滚
 │   │       └── tests.rs             # 协调器故障与重试测试
 │   ├── cli/
 │   │   ├── mod.rs                   # VyOS 风格交互、会话私有草稿与差异展示
 │   │   ├── bgp.rs                   # 邻居、收发清单的配置树与差异
+│   │   ├── wan.rs                   # 线路子树的编辑、比较及 JSON 转换
 │   │   ├── ospf.rs                  # 按节点编辑协议实例并生成草稿差异
 │   │   └── completion.rs            # 当前模式的命令语法、Tab 候选与上下文帮助
 │   ├── interfaces/
@@ -63,10 +67,20 @@ routeros/
 │   │       ├── mod.rs               # 按节点及地址族校验、合并协议配置
 │   │       ├── frr.rs               # 绑定本机 FRR、读回运行配置、逐项写入
 │   │       └── recovery.rs          # 持久游标、失败补偿、守护进程重启恢复
-│   ├── wan/                         # [建议] 双栈线路探测和按连接选路
+│   ├── wan/
+│   │   ├── mod.rs                   # 节点与线路意图、输入兼容和本机绑定预检
+│   │   ├── health.rs                # 各族各出口独立的连续轮次判定
+│   │   ├── probe.rs                 # 绑定出口、线路标记和源地址的 ICMP 探测
+│   │   ├── runtime.rs               # 调度探测、选择新流出口并发布观测结果
+│   │   ├── linux.rs                 # nftables、连接标记、策略表和回读
+│   │   └── recovery.rs              # 内核写入回执、状态重放与已占用标记保护
 │   ├── firewall/                    # [建议] IPv4、IPv6 访问控制
 │   └── nat/                         # [建议] IPv4 地址转换
 ├── tests/
+│   ├── linux_wan.rs                 # 运营商、动态协议、配置恢复与 SNAT 原流实验入口
+│   ├── wan/                         # 客户端、双运营商、事务与 conntrackd 实验
+│   ├── ha/wan_lab.py                # 仲裁和两节点实际转发门禁
+│   ├── bgp/wan_routes.py            # 更具体路由与运营商侧发布观测
 │   ├── config_cli.rs                # 单机 CLI 与配置事务集成测试
 │   ├── linux_ebgp.rs                # 双栈来源、事务与真实业务验收入口
 │   ├── bgp/{lab,updates}.py         # 两家运营商、业务主机和 MRT 更新记录
@@ -132,7 +146,7 @@ flowchart TB
 | 双机 `src/ha/` | **部分实现**。仲裁器串行记录任期与配置决定，节点持久暂存并通过本机 Unix socket 复制正文。CLI 支持无主引导和仲裁状态查询。在专属 Linux 命名空间可显式换任和重接备机，旧主由外侧端口隔离。内核负责执行候选许可的到期时间。节点协调器接入双栈静态路由提交、确认和回滚。主备分别预检同名出口，在各自的内核中建立和回读受管条目。换任沿用原确认期限，冲突时保留外部条目并逐键报告。接口和故障时序见[配置复制规格](superpowers/specs/2026-12-01-ha-config-replication-design.md)。 |
 | 接口 `src/interfaces/` | 已实现节点静态地址与共享 VIP。提交、版本确认和超时回滚与路由共用一次事务。节点回执记录本机接口身份，复制正文仅携带地址意图。重接前，仲裁器核对备机实况及其恢复日志。逻辑出口管理留待后续。[地址规格](superpowers/specs/2026-12-02-interface-addresses-design.md) · [地址恢复实现](../src/interfaces/recovery.rs) |
 | 动态路由 `src/protocols/` | 已实现默认表、骨干区域的 OSPFv2 和 OSPFv3。Rust 保存配置版本和本机写入回执，FRR 建立邻接并由 zebra 安装动态路由。两端可独立学习路由，节点协调器控制业务转发。双栈 eBGP 按邻居限制收发，主机的发布许可与转发门禁共用内核期限。[协议设计](superpowers/specs/2026-12-02-dual-stack-ospf-design.md) |
-| 多线路 `src/wan/` | **建议**。以“线路 × IPv4/IPv6”为单位探测多个目标，按健康结果执行主备或按连接分担。前台配置定义策略，后台探测更新运行状态，执行器调整新连接可用出口。已有连接保留原出口和映射。物理线路已断时，其上已有连接可能中断。 |
+| 多线路 `src/wan/` | **已实现，隔离 Linux 验证**。每条线路独立探测 IPv4、IPv6。主备或等权分担仅改变普通新 TCP、UDP 连接的出口。原连接继续查原线路的专属表，线路物理中断时其业务可能中断。HA 复制配置，两端各自探测，业务放行沿用节点门禁。[验收记录](superpowers/plans/2026-12-02-dual-stack-multi-wan-implementation.md#实施与验收记录) |
 | 网关策略 `src/firewall/`、`src/nat/` | **建议**。分别编译双栈访问控制和 IPv4 NAT，在 Linux 的受管规则对象上执行并回读。与多 WAN 约定连接标记与出口归属。VIP 接管和会话同步可复用实验中的 Keepalived、conntrackd，产品级授权、同步降级告警和回切由 HA 管理。 |
 
 首版只为开始交付的模块创建目录。若后续某个模块需要独立的升级周期或权限隔离，再拆成 crate 或独立服务。私有 socket 和状态目录沿用本机用户权限边界。建议运维查询统一携带节点、角色、配置版本，并分别显示期望配置与实际应用结果，方便把路由冲突定位到具体节点。
