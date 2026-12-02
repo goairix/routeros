@@ -66,6 +66,10 @@ def dataplane():
             client.stdin.write(json.dumps([af,proto,host,port])+"\n")
             client.stdin.flush()
             return client.stdout.readline().strip()
+        if sys.argv[2:] == ["transaction"]:
+            from transaction import verify
+            verify(sys.argv[1],node,flow,procs)
+            return
         a,b,both=[True,False],[False,True],[True,True]
         run("nft","-f","-",text=True,input="""table inet external {
  chain tag { type filter hook prerouting priority -160; meta mark set meta mark | 64; }
@@ -132,7 +136,7 @@ def main():
  chain incoming { type filter hook input priority 0; ip protocol icmp counter; }
 }""")
 
-    if sys.argv[2:] == ["dataplane"]:
+    if sys.argv[2:] in (["dataplane"], ["transaction"]):
         dataplane()
         return
     for i in (1, 2):

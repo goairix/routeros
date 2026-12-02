@@ -511,3 +511,28 @@ fn wan_model_invalid_file_does_not_start_transaction() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("WAN"));
     assert_eq!(lab.ok(&["status"])["confirmed_version"], 0);
 }
+
+#[test]
+fn wan_cli_empty_status_and_clear_draft() {
+    let lab = Lab::new();
+    assert_eq!(lab.ok(&["wan", "show"])["enabled"], false);
+    use std::process::Stdio;
+    let mut child = lab
+        .cmd()
+        .arg("shell")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            b"configure\nset wan mode balance\nset wan preferred A\ncompare\ndiscard\nexit\nexit\n",
+        )
+        .unwrap();
+    let view = child.wait_with_output().unwrap();
+    assert!(view.status.success());
+    assert!(String::from_utf8_lossy(&view.stdout).contains("set wan preferred A"));
+}

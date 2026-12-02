@@ -49,6 +49,12 @@ impl State {
                 return Err(Error::other("unsupported route snapshot"));
             }
             records.validate()?;
+            if let Some(w) = &records.wan
+                && w.pending.as_ref().map(|(v, _)| *v)
+                    != self.pending.as_ref().map(|p| p.version.id)
+            {
+                return Err(Error::other("WAN journal differs from pending version"));
+            }
             if let Some(b) = &records.bgp
                 && b.pending.as_ref().map(|(v, _)| *v)
                     != self.pending.as_ref().map(|p| p.version.id)

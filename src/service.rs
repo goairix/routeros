@@ -1,5 +1,6 @@
 mod edit;
 mod protocols;
+mod wan;
 use crate::interfaces::{
     address::{self, Intent as AddressIntent},
     recovery as addresses,
@@ -78,6 +79,9 @@ pub enum Request {
     EditAll,
     /// 可接收 BGP 的编辑协议，旧 EditAll 仍只返回 OSPF。
     EditProtocols,
+    /// 带多 WAN 意图的编辑视图。旧版请求保留原响应。
+    EditWan,
+    WanShow,
     BgpShow {
         peer: std::net::IpAddr,
         destination: Option<std::net::IpAddr>,
@@ -383,6 +387,8 @@ fn verify_routes(owned: &[Installed]) -> Result<()> {
 
 /// 串行协调事务状态、到期检查和快照提交。
 struct Manager {
+    wan_runtime: crate::wan::runtime::Runtime,
+    wan_error: Option<String>,
     writer: Option<UnixListener>,
     route_error: Option<String>,
     ospf_error: Option<String>,
@@ -407,6 +413,8 @@ impl Manager {
             )
         });
         let mut manager = Self {
+            wan_runtime: Default::default(),
+            wan_error: None,
             writer: None,
             route_error: None,
             ospf_error: None,
@@ -455,7 +463,8 @@ impl Manager {
             return Ok(());
         };
         if r.context != context {
-            if r.ospf.is_some()
+            if r.wan.is_some()
+                || r.ospf.is_some()
                 || r.bgp.is_some()
                 || !r.context.same_deployment_after_reboot(&context)
                 || r.journal.is_some()
@@ -560,6 +569,8 @@ impl Manager {
         j.phase = Phase::RollingBack;
         self.state.routes.as_mut().unwrap().journal = Some(j.clone());
         self.store.save(&self.state).map_err(SaveError::into_io)?;
+        let wan_restored = self.wan_stage(true);
+        self.wan_error = wan_restored.as_ref().err().map(ToString::to_string);
         let restored = self.address_stage(false, true, || Ok(()))?.is_ok();
         let clean = recovery::rollback(&Linux, &mut j, |progress| {
             self.state.routes.as_mut().unwrap().journal = Some(progress.clone());
@@ -582,7 +593,7 @@ impl Manager {
         let withdrawn = bgp_restored
             && protocols_restored
             && self.address_stage(true, true, || Ok(()))?.is_ok();
-        let clean = clean && restored && withdrawn;
+        let clean = clean && restored && withdrawn && wan_restored.is_ok();
         self.budget = None;
         if !clean {
             self.state
@@ -597,6 +608,9 @@ impl Manager {
         }
         if clean {
             let records = self.state.routes.as_mut().unwrap();
+            if let Some(w) = &mut records.wan {
+                w.pending = None;
+            }
             if let Some(b) = &mut records.bgp {
                 b.pending = None;
                 if b.owned.instance.is_none() {
@@ -626,7 +640,7 @@ impl Manager {
         seconds: u64,
         now: u64,
         explicit_addresses: bool,
-        explicit_protocols: bool,
+        edits: (bool, bool),
         draft_routes: Option<Vec<crate::routes::Route>>,
     ) -> Result<Reply> {
         let start = Instant::now();
@@ -635,7 +649,9 @@ impl Manager {
             Err(e) => return Ok(Reply::Err(e.to_string())),
         };
         let mut next = self.state.clone();
+        let (explicit_protocols, explicit_wan) = edits;
         let records = next.routes.get_or_insert_with(|| Records {
+            wan: None,
             bgp: None,
             ospf: None,
             addresses: None,
@@ -690,6 +706,9 @@ impl Manager {
             Some(v) => v,
             None => return Ok(Reply::Err("version overflow".into())),
         };
+        if let Err(e) = wan::prepare(records, &config, version, explicit_wan) {
+            return Ok(Reply::Err(e.to_string()));
+        }
         if let Err(e) = protocols::prepare(
             records,
             &mut config,
@@ -762,6 +781,9 @@ impl Manager {
         if result.is_ok() {
             result = self.address_stage(false, false, permit)?;
         }
+        if result.is_ok() {
+            result = self.wan_stage(false);
+        }
         let verified = result
             .and_then(|()| verify_routes(&j.desired))
             .and_then(|()| verify_addresses(self.state.routes.as_ref().unwrap()))
@@ -811,8 +833,10 @@ impl Manager {
     fn handle(&mut self, req: Request) -> Result<Reply> {
         let now = wall_ms()?;
         self.expire(now)?;
+        let mut explicit_wan =
+            matches!(&req,Request::Commit{config,..} if config.contains_key("wan"));
         if let Request::Commit { config, .. } = &req
-            && let Err(e) = crate::wan::guard(config, &["local"])
+            && let Err(e) = crate::wan::edit(config, &["local"])
         {
             return Ok(Reply::Err(e.to_string()));
         }
@@ -828,6 +852,12 @@ impl Manager {
         let mut explicit_addresses =
             matches!(&req,Request::Commit{config,..} if config.contains_key(address::KEY));
         let req = match req {
+            Request::WanShow => {
+                let mut v = self.wan_runtime.view();
+                v["error"] = json!(self.wan_error);
+                v["version"] = json!(self.state.active().id);
+                return Ok(Reply::Ok(v));
+            }
             Request::AddressCheck { config } => {
                 return Ok(Reply::AddressPlan(
                     config,
@@ -867,6 +897,7 @@ impl Manager {
             Request::EditRoutes
             | Request::EditConfig
             | Request::EditAll
+            | Request::EditWan
             | Request::EditProtocols => {
                 let mut intent = AddressIntent::default();
                 if let Some(a) = self
@@ -889,12 +920,13 @@ impl Manager {
                     .map(|i| i.route.clone())
                     .collect();
                 return Ok(Reply::Ok(serde_json::to_value(RouteDraft {
+                    wan: matches!(req,Request::EditWan).then(|| json!({"format":1,"policy":self.state.routes.as_ref().and_then(|r|r.wan.as_ref()).and_then(|w|w.confirmed.as_ref())})),
                     base: EditBase {
                         version: self.state.confirmed.id,
                         role: None,
                     },
                     routes,
-                    protocols: matches!(req, Request::EditAll | Request::EditProtocols).then(
+                    protocols: matches!(req, Request::EditAll | Request::EditWan | Request::EditProtocols).then(
                         || {
                             let r = self.state.routes.as_ref();
                             let mut node = json!(
@@ -903,7 +935,7 @@ impl Manager {
                                     .cloned()
                                     .unwrap_or_default()
                             );
-                            if matches!(req, Request::EditProtocols)
+                            if matches!(req, Request::EditWan | Request::EditProtocols)
                                 && let Some(b) = r
                                     .and_then(|r| r.bgp.as_ref())
                                     .and_then(|b| b.owned.instance.as_ref())
@@ -915,7 +947,7 @@ impl Manager {
                     ),
                     addresses: matches!(
                         req,
-                        Request::EditConfig | Request::EditAll | Request::EditProtocols
+                        Request::EditConfig | Request::EditAll | Request::EditWan | Request::EditProtocols
                     )
                     .then_some(intent),
                 })?));
@@ -929,6 +961,7 @@ impl Manager {
                     return Ok(Reply::Err("HA request sent to standalone service".into()));
                 }
                 // 同一轮 handle 内比较基线并走原提交流程，中间没有其他写入者。
+                explicit_wan = draft.wan.is_some();
                 explicit_addresses = draft.addresses.is_some();
                 explicit_protocols = draft.protocols.is_some();
                 if let Some(p) = &draft.protocols
@@ -1049,7 +1082,8 @@ impl Manager {
         }
         let start = Instant::now();
         if let Request::Commit { config, .. } = &req
-            && (explicit_protocols
+            && (explicit_wan
+                || explicit_protocols
                 || explicit_addresses
                 || config.contains_key("routes")
                 || self.state.routes.is_some())
@@ -1062,7 +1096,7 @@ impl Manager {
                 seconds,
                 now,
                 explicit_addresses,
-                explicit_protocols,
+                (explicit_protocols, explicit_wan),
                 draft_routes,
             );
             if self.state.routes.is_none() {
@@ -1074,7 +1108,15 @@ impl Manager {
             && let Some(j) = journal
             && *id == j.version
         {
-            let verify = protocols::verify(self.state.routes.as_ref().unwrap())
+            let verify = self
+                .state
+                .routes
+                .as_ref()
+                .unwrap()
+                .wan
+                .as_ref()
+                .map_or(Ok(()), |w| w.verify())
+                .and_then(|()| protocols::verify(self.state.routes.as_ref().unwrap()))
                 .and_then(|()| verify_addresses(self.state.routes.as_ref().unwrap()))
                 .and_then(|()| verify_routes(&j.desired))
                 .and_then(|()| {
@@ -1108,6 +1150,8 @@ impl Manager {
             | Request::EditAll
             | Request::OspfShow { .. }
             | Request::CommitRoutes { .. }
+            | Request::EditWan
+            | Request::WanShow
             | Request::Status
             | Request::AddressCheck { .. }
             | Request::InterfaceShow { .. }
@@ -1130,6 +1174,11 @@ impl Manager {
             && let Some(r) = candidate.routes.as_mut()
             && let Some(j) = r.journal.take()
         {
+            if let Some(w) = &mut r.wan
+                && let Some((_, p)) = w.pending.take()
+            {
+                w.confirmed = p;
+            }
             if let Some(a) = &mut r.addresses
                 && let Some(aj) = a.journal.take()
             {
@@ -1249,6 +1298,23 @@ pub fn serve(dir: &Path) -> Result<()> {
     let mut next_protocol_check = Instant::now();
     loop {
         manager.expire(wall_ms()?)?;
+        let wan_active = manager
+            .state
+            .routes
+            .as_ref()
+            .and_then(|r| r.wan.as_ref())
+            .is_some_and(|w| w.target().is_some() || w.writing.is_some())
+            && manager.route_error.is_none();
+        let wan_active = wan_active
+            && manager
+                .state
+                .routes
+                .as_ref()
+                .and_then(|r| r.journal.as_ref())
+                .is_none_or(|j| j.phase == Phase::Pending);
+        if wan_active {
+            manager.wan_error = manager.wan_stage(false).err().map(|e| e.to_string());
+        }
         let monitoring = manager
             .state
             .routes
@@ -1272,7 +1338,7 @@ pub fn serve(dir: &Path) -> Result<()> {
                 // 周期性复查墙钟，以便系统时间向前调整时及时处理绝对截止时间。
                 let wait = total
                     .saturating_sub(start.elapsed())
-                    .min(Duration::from_millis(250));
+                    .min(Duration::from_millis(if wan_active { 75 } else { 250 }));
                 match rx.recv_timeout(wait) {
                     Ok(job) => job,
                     Err(RecvTimeoutError::Timeout) => continue,
@@ -1281,6 +1347,11 @@ pub fn serve(dir: &Path) -> Result<()> {
                     }
                 }
             }
+            None if wan_active => match rx.recv_timeout(Duration::from_millis(75)) {
+                Ok(j) => j,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(e) => return Err(Error::other(e)),
+            },
             None if monitoring => {
                 match rx.recv_timeout(next_protocol_check.saturating_duration_since(Instant::now()))
                 {

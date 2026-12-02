@@ -88,3 +88,25 @@ fn wan_install_sample() {
     routeros::wan::linux::transition(&before, &after, false).unwrap();
     std::fs::write("/tmp/wan-plane.json", serde_json::to_vec(&after).unwrap()).unwrap();
 }
+
+#[test]
+#[ignore = "requires Linux namespaces and conntrack-tools"]
+fn wan_transaction() {
+    assert!(
+        Command::new("unshare")
+            .args([
+                "--mount",
+                "--net",
+                "--propagation",
+                "private",
+                "python3",
+                "-B",
+                "tests/wan/lab.py"
+            ])
+            .arg(env!("CARGO_BIN_EXE_routeros"))
+            .arg("transaction")
+            .status()
+            .unwrap()
+            .success()
+    );
+}

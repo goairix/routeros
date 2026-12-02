@@ -360,7 +360,11 @@ fn audit_marks() -> Result<()> {
                     return Err(invalid("external policy rule overlaps WAN mark bits"));
                 }
             }
-            if row["table"] == TABLE.to_string() || row["table"] == (TABLE + 1).to_string() {
+            if row["table"]
+                .as_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .is_some_and(|t| (TABLE..TABLE + 2).contains(&t))
+            {
                 return Err(invalid("external policy rule references WAN table"));
             }
         }
@@ -443,4 +447,81 @@ pub fn transition(before: &Plane, after: &Plane, replay: bool) -> Result<()> {
         return Err(invalid("dataplane readback mismatch"));
     }
     Ok(())
+}
+
+/// 补偿只修改仍等于已登记前态的对象。其余冲突逐项保留，让管理员可在原始现场处理。
+pub fn restore(from: &Plane, to: &Plane) -> Result<()> {
+    from.validate()?;
+    to.validate()?;
+    let a = entries(from);
+    let b = entries(to);
+    let seen = observe()?;
+    let mut faults = Vec::new();
+    for k in a
+        .keys()
+        .chain(b.keys())
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        let current = seen.get(k);
+        if current == b.get(k).map(|e| &e.row) {
+            continue;
+        }
+        if (current.is_none() && a.get(k) == b.get(k))
+            || (current.is_some() && current != a.get(k).map(|e| &e.row))
+        {
+            faults.push(format!("external object at {k:?}"));
+            continue;
+        }
+        let op = (|| {
+            if let Some(e) = a.get(k).filter(|_| current.is_some()) {
+                change(*k, "del", e)?
+            }
+            if let Some(e) = b.get(k) {
+                change(*k, "add", e)?
+            }
+            Ok::<_, Error>(())
+        })();
+        if let Err(e) = op {
+            faults.push(format!("{k:?}: {e}"))
+        }
+    }
+    let old_table = expected(from)?;
+    let new_table = expected(to)?;
+    let table = current()?;
+    if table != new_table {
+        if table == old_table {
+            let prefix = if table.is_some() {
+                "delete table inet routeros_wan\n"
+            } else {
+                ""
+            };
+            run(
+                &["/usr/sbin/nft", "-f", "-"],
+                &format!("{prefix}{}", to.batch()),
+            )?;
+        } else {
+            faults.push("external change to nft table routeros_wan".into())
+        }
+    }
+    if !faults.is_empty() {
+        return Err(invalid(&faults.join(", ")));
+    }
+    verify(to)
+}
+
+/// 未能查询连接跟踪表时不能证明旧标记可释放。两种地址族均须检查。
+pub fn slot_in_use(slot: usize) -> Result<bool> {
+    let mark = format!("{:#x}/{MASK:#x}", (slot + 1) << 24);
+    for family in ["ipv4", "ipv6"] {
+        if !run(
+            &["/usr/sbin/conntrack", "-L", "-f", family, "--mark", &mark],
+            "",
+        )?
+        .trim()
+        .is_empty()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

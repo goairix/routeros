@@ -223,6 +223,7 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
         let records = match setup.seed_routes {
             Some(r) => r,
             None => Records {
+                wan: None,
                 bgp: None,
                 ospf: None,
                 addresses: None,
@@ -314,7 +315,7 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
                 Request::EditRoutes => node.edit_routes(false, false, false),
                 Request::EditConfig => node.edit_routes(true, false, false),
                 Request::EditAll => node.edit_routes(true, true, false),
-                Request::EditProtocols => node.edit_routes(true, true, true),
+                Request::EditWan | Request::EditProtocols => node.edit_routes(true, true, true),
                 Request::BgpShow { .. } => unreachable!(),
                 Request::CommitRoutes {
                     draft,

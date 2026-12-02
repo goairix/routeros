@@ -9,6 +9,8 @@ use std::io::{Error, Result};
 #[serde(deny_unknown_fields)]
 pub struct Records {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wan: Option<crate::wan::recovery::Records>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bgp: Option<crate::protocols::bgp::recovery::Records>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ospf: Option<crate::protocols::ospf::recovery::Records>,

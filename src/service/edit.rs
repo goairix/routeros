@@ -31,6 +31,8 @@ impl EditBase {
 #[serde(deny_unknown_fields)]
 pub struct RouteDraft {
     pub base: EditBase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wan: Option<serde_json::Value>,
     pub routes: Vec<Route>,
     /// 只有本次编辑的协议实例进入提交。旧编辑客户端继续使用原响应形状。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -54,6 +56,9 @@ impl RouteDraft {
                 "routes".into(),
                 serde_json::value::to_raw_value(&self.routes)?,
             );
+        }
+        if let Some(w) = self.wan {
+            config.insert("wan".into(), serde_json::value::to_raw_value(&w)?);
         }
         if let Some(p) = self.protocols {
             config.insert("protocols".into(), serde_json::value::to_raw_value(&p)?);

@@ -5,6 +5,7 @@
 mod bgp;
 mod completion;
 mod ospf;
+mod wan;
 
 use crate::{call_cli, parse_seconds};
 use completion::{Commands, SET_DIRECT, SET_VIA};
@@ -26,6 +27,8 @@ type Routes = BTreeMap<(String, u32), Route>;
 /// original 始终代表开始编辑或上次成功提交时看到的版本，用于生成可审阅的差异。
 struct Draft {
     base: EditBase,
+    wan: wan::Lines,
+    original_wan: wan::Lines,
     original_bgp: routeros::protocols::bgp::Nodes,
     bgp: routeros::protocols::bgp::Nodes,
     original_protocols: Nodes,
@@ -38,8 +41,7 @@ struct Draft {
 
 impl Draft {
     fn open(dir: &Path) -> Result<Self> {
-        let draft: RouteDraft =
-            serde_json::from_value(service::call(dir, Request::EditProtocols)?)?;
+        let draft: RouteDraft = serde_json::from_value(service::call(dir, Request::EditWan)?)?;
         let original: Routes = draft
             .routes
             .into_iter()
@@ -54,7 +56,10 @@ impl Draft {
         let bgp = bgp::take(&mut snapshot)?;
         let mut protocols: Nodes = serde_json::from_value(snapshot)?;
         protocols.retain(|_, m| !m.is_empty());
+        let wan = wan::lines(draft.wan, draft.base.role.is_some())?;
         Ok(Self {
+            original_wan: wan.clone(),
+            wan,
             original_bgp: bgp.clone(),
             bgp,
             original_protocols: protocols.clone(),
@@ -68,7 +73,8 @@ impl Draft {
     }
 
     fn changed(&self) -> bool {
-        self.original_bgp != self.bgp
+        self.original_wan != self.wan
+            || self.original_bgp != self.bgp
             || self.original_protocols != self.protocols
             || self.original != self.current
             || self.original_addresses != self.addresses
@@ -116,6 +122,12 @@ impl Draft {
         let mut new = ospf::lines(&self.protocols, self.base.role.is_some());
         old.extend(bgp::lines(&self.original_bgp, self.base.role.is_some()));
         new.extend(bgp::lines(&self.bgp, self.base.role.is_some()));
+        old.extend(
+            self.original_wan
+                .iter()
+                .map(|l| format!("set {}", l.join(" "))),
+        );
+        new.extend(self.wan.iter().map(|l| format!("set {}", l.join(" "))));
         for row in old.difference(&new) {
             writeln!(out, "- {row}")?;
         }
@@ -182,6 +194,9 @@ impl Draft {
             routeros::protocols::ospf::patch(&self.original_protocols, &self.protocols);
         bgp::patch(&self.original_bgp, &self.bgp, &mut changes)?;
         let draft = RouteDraft {
+            wan: (self.wan != self.original_wan)
+                .then(|| wan::envelope(&self.wan))
+                .transpose()?,
             base: self.base.clone(),
             protocols: (self.protocols != self.original_protocols || self.bgp != self.original_bgp)
                 .then_some(changes),
@@ -205,6 +220,7 @@ impl Draft {
             .ok_or_else(|| Error::other("missing deadline; check status"))?;
         // 若本次变更超时，后续编辑仍绑定该版本，服务会要求重新读取已回滚的基线。
         self.base.version = id;
+        self.original_wan.clone_from(&self.wan);
         self.original_bgp.clone_from(&self.bgp);
         self.original_protocols.clone_from(&self.protocols);
         self.original.clone_from(&self.current);
@@ -328,6 +344,11 @@ fn command(
                     }
                 }
                 [verb @ ("set" | "delete"), path @ ..]
+                    if matches!(path, ["wan", ..] | ["nodes", _, "wan", ..]) =>
+                {
+                    wan::edit(&mut d.wan, *verb == "set", path, d.base.role.is_some())?
+                }
+                [verb @ ("set" | "delete"), path @ ..]
                     if matches!(
                         path,
                         ["protocols", "bgp", ..] | ["nodes", _, "protocols", "bgp", ..]
@@ -363,6 +384,7 @@ fn command(
 /// 内核实况、节点角色和历史事务由原有的服务查询返回，避免从草稿推断运行状态。
 fn show(dir: &Path, args: &[&str], out: &mut impl Write) -> Result<()> {
     let req = match args {
+        ["wan"] => Request::WanShow,
         ["interfaces"] => Request::InterfaceShow { name: None },
         ["interfaces", name] => Request::InterfaceShow {
             name: Some((*name).to_owned()),

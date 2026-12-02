@@ -825,6 +825,7 @@ impl<P: Peers> Node<P> {
         self.owner(&d)?;
         let image = ConfigImage::decode(lock(&self.replica)?.image(d.confirmed)?)?;
         Ok(serde_json::to_value(RouteDraft {
+            wan: None,
             base: EditBase {
                 version: d.confirmed.version,
                 role: Some(d.role),
