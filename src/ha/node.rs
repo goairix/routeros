@@ -481,7 +481,12 @@ impl<P: Peers> Node<P> {
         // 同一任期和正文的定时器收紧或确认，只改变内核许可。健康会话无需重新协商。
         let continuous = self.open.is_some_and(|(term, prior, end)| {
             term == d.role.term && prior == id && end.is_none_or(|e| Instant::now() < e)
-        }) && self.log.routes.as_ref().is_some_and(|r| r.bgp.is_some())
+        }) && self
+            .log
+            .routes
+            .as_ref()
+            .and_then(|r| r.bgp.as_ref())
+            .is_some_and(|b| b.owned.instance.is_some())
             && gate.active(self.open.and_then(|(_, _, end)| end.map(|_| id.version)))?
             && self.bgp_ready(id, true, &*gate).is_ok();
         self.open = None;

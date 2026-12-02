@@ -11,10 +11,10 @@ from gate_lab import run, CLI
 import subprocess
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ospf"))
-from lab import Router, wait
+from lab import Router, wait  # noqa: E402
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / "bgp"))
-from updates import events
+from updates import events  # noqa: E402
 
 
 def hosts(index, n):
@@ -247,6 +247,29 @@ def history(lab):
 
 def ebgp_session_fence(lab):
     config, _ = enabled(lab)
+    # 同一 WAN 上的 OSPF 邻接使用 4 秒 dead timer，覆盖管理进程暂停的整个窗口。
+    for n, rid in (("a", "192.0.2.31"), ("y", "192.0.2.2")):
+        r = lab.engines[n]
+        r.daemon("ospfd")
+        r.vty(
+            "ospfd",
+            "configure terminal",
+            "router ospf",
+            f"ospf router-id {rid}",
+            "exit",
+            "interface eth2",
+            "ip ospf network point-to-point",
+            "ip ospf hello-interval 1",
+            "ip ospf dead-interval 4",
+            "ip ospf area 0.0.0.0",
+            "end",
+        )
+    carrier = lab.engines["y"]
+
+    def ospf_full():
+        return "Full" in carrier.vty("ospfd", "show ip ospf neighbor").stdout
+
+    wait(ospf_full, 15)
     # 原候选与基线均允许发布，暂停管理进程才能证明 TCP 通道由内核独立到期。
     removed = hosts(2, 2)[1]
     peers = config["protocols"]["nodes"]["A"]["bgp"]["neighbors"]
@@ -311,12 +334,42 @@ def ebgp_session_fence(lab):
             time.time(),
             flush=True,
         )
+        assert ospf_full()
+        # 未登记的对端仍能连到同一 bgpd 的监听端口，两族分别实测 TCP 握手。
+        for j, addr in enumerate(hosts(1, 88)):
+            carrier.ip(
+                "addr",
+                "add",
+                addr + ("/128" if j else "/32"),
+                "dev",
+                "eth2",
+                *(["nodad"] if j else []),
+            )
+            run(
+                "ip",
+                "netns",
+                "exec",
+                carrier.ns,
+                "python3",
+                "-c",
+                "import socket,sys; "
+                "socket.create_connection((sys.argv[1],179),2,(sys.argv[2],0)).close()",
+                hosts(1, 31)[j],
+                addr,
+            )
         assert lab.engines["a"].processes["bgpd"].poll() is None
         assert not any(visible(lab, "z", 31, j) for j in (0, 1))
     finally:
         os.kill(lab.nodes["a"].pid, signal.SIGCONT)
     wait(lambda: published(lab, 31), 45)
     verify_service(lab)
+    cleared = lab.commit(
+        {"protocols": {"format": 1, "nodes": {"A": {"bgp": {}}, "B": {"bgp": {}}}}},
+        "clear-both",
+        30,
+    )
+    lab.confirm(cleared)
+    assert all(lab.status_of(n)["bgp_state"] is None for n in "ab")
     history(lab)
 
 
