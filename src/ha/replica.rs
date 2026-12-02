@@ -84,7 +84,14 @@ impl State {
         {
             return Err(Error::other("replica binding or high water mismatch"));
         }
-        verify(self.base.id, self.base.text.as_bytes())?;
+        let verify_local = |image: &Image| -> Result<()> {
+            verify(image.id, image.text.as_bytes())?;
+            if let Some(a) = ConfigImage::decode(image.text.as_bytes())?.addresses {
+                a.validate(node, Some(peer))?;
+            }
+            Ok(())
+        };
+        verify_local(&self.base)?;
         if let Some(s) = &self.staged {
             self.check_ticket(&s.ticket)?;
             if s.ticket.base != self.base.id
@@ -94,7 +101,7 @@ impl State {
             {
                 return Err(Error::other("inconsistent staged replica"));
             }
-            verify(s.candidate.id, s.candidate.text.as_bytes())?;
+            verify_local(&s.candidate)?;
         }
         Ok(())
     }
@@ -166,6 +173,24 @@ impl Replica {
             self.save(next)?;
         }
         Ok(())
+    }
+    /// 仲裁器持有复接端的门禁锁，读取两端尚可应用的正文，核对潜在 VIP。
+    #[cfg(target_os = "linux")]
+    pub(super) fn virtual_ips(
+        dir: &std::path::Path,
+        cluster: &str,
+        node: &str,
+        peer: &str,
+    ) -> Result<Vec<std::net::IpAddr>> {
+        let s: State = Store::read_at(dir, HaSnapshot::Replica)?;
+        s.validate(cluster, node, peer)?;
+        let mut ips = Vec::new();
+        for image in std::iter::once(&s.base).chain(s.staged.iter().map(|s| &s.candidate)) {
+            if let Some(a) = ConfigImage::decode(image.text.as_bytes())?.addresses {
+                ips.extend(a.vip.iter().map(|a| a.cidr.ip));
+            }
+        }
+        Ok(ips)
     }
     pub(super) fn peer(&self) -> &str {
         &self.state.peer
@@ -242,6 +267,9 @@ impl Replica {
                 return Err(Error::other("stale replica ticket"));
             }
             let image = Image::new(t.candidate, candidate)?;
+            if let Some(a) = ConfigImage::decode(candidate)?.addresses {
+                a.validate(&self.state.node, Some(&self.state.peer))?;
+            }
             let mut next = self.state.clone();
             next.term = t.origin.term;
             next.high_water = t.candidate.version;

@@ -216,7 +216,26 @@ impl History {
             ));
         }
         let managed = verified_routes(node, &state)?;
-        let bytes = ConfigImage::encode(&state.confirmed.config, &managed)?;
+        let addresses = state
+            .routes
+            .as_ref()
+            .and_then(|r| r.addresses.as_ref())
+            .map(|a| {
+                let mut intent = crate::interfaces::address::Intent::default();
+                intent.nodes.insert(
+                    node.id.clone(),
+                    a.owned.iter().map(|i| i.address.clone()).collect(),
+                );
+                intent
+            });
+        let mut config = state.confirmed.config.clone();
+        if let Some(a) = &addresses {
+            config.insert(
+                crate::interfaces::address::KEY.into(),
+                serde_json::value::to_raw_value(a)?,
+            );
+        }
+        let bytes = ConfigImage::encode_with_addresses(&config, &managed, addresses)?;
         if bytes.len() > super::wire::IMAGE_LIMIT {
             return Err(Error::other("baseline exceeds replication image limit"));
         }
@@ -234,7 +253,7 @@ fn verified_routes(node: &Node, state: &State) -> Result<Vec<Route>> {
     let Some(r) = &state.routes else {
         return Ok(vec![]);
     };
-    if r.owned.is_empty() {
+    if r.owned.is_empty() && r.addresses.as_ref().is_none_or(|a| a.owned.is_empty()) {
         return Ok(vec![]);
     }
     std::thread::scope(|s| {
@@ -244,6 +263,9 @@ fn verified_routes(node: &Node, state: &State) -> Result<Vec<Route>> {
             }
             if linux::context()? != r.context {
                 return Err(Error::other("route ownership namespace or boot mismatch"));
+            }
+            if let Some(a) = &r.addresses {
+                crate::interfaces::recovery::verify(&a.owned)?;
             }
             for item in &r.owned {
                 recovery::check(&linux::Linux, &item.route, Some(item))?;

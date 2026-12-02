@@ -239,6 +239,38 @@ impl Fencer {
         gate.role(None)?;
         Ok(gate)
     }
+    /// forwarding 关闭时仍会应答 ARP/NDP，重接原主前从其实际网络命名空间读取地址。
+    pub(in crate::ha) fn check_standby_addresses(
+        &self,
+        node: usize,
+        vips: &BTreeSet<std::net::IpAddr>,
+    ) -> Result<()> {
+        if vips.is_empty() {
+            return Ok(());
+        }
+        let links = self.nodes[node].json("ip", &["-j", "address", "show"])?;
+        for link in links
+            .as_array()
+            .ok_or_else(|| Error::other("invalid link snapshot"))?
+        {
+            for a in link["addr_info"]
+                .as_array()
+                .ok_or_else(|| Error::other("invalid address snapshot"))?
+            {
+                let ip = a["local"]
+                    .as_str()
+                    .ok_or_else(|| Error::other("unknown local IP"))?
+                    .parse()
+                    .map_err(Error::other)?;
+                if vips.contains(&ip) {
+                    return Err(Error::other(format!(
+                        "standby still holds virtual address {ip}; ports remain fenced"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
     /// 在持锁且本地转发关闭时恢复业务接线；任一端口重接失败则重新隔离。
     pub(in crate::ha) fn reconnect(
         &self,

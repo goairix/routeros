@@ -131,6 +131,23 @@ fn listen_peer(endpoint: Endpoint, arb: PathBuf, namespace: String, replica: Sha
                             &baseline.managed,
                             &candidate_image.managed,
                         )?;
+                        if let Some(a) = &candidate_image.addresses {
+                            a.validate(&endpoint.node, Some(&endpoint.peer))?;
+                        }
+                        let r = journal
+                            .routes
+                            .as_ref()
+                            .ok_or_else(|| err("missing local ownership journal"))?;
+                        routes::verify_addresses(
+                            r,
+                            ticket.base.version,
+                            &baseline.local_addresses(&endpoint.node, false),
+                        )?;
+                        routes::preflight_addresses(
+                            r,
+                            &candidate_image.local_addresses(&endpoint.node, true),
+                            &candidate_image.managed,
+                        )?;
                         if let Some(old) = local.staged().filter(|old| *old != ticket).cloned() {
                             let d = decide(&arb, Command::Probe { id: old.request })?;
                             let r = d.record.ok_or_else(|| err("previous stage unresolved"))?;
@@ -210,6 +227,7 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
         cli.poll_node(
             next.saturating_duration_since(Instant::now()),
             (&members.0, &members.1),
+            node.log.routes.as_ref().and_then(|r| r.addresses.clone()),
             |r| match r {
                 Request::Status => node.status(None),
                 Request::EditRoutes => node.edit_routes(false),

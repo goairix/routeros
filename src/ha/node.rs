@@ -253,6 +253,11 @@ impl<P: Peers> Node<P> {
             let replica = lock(&self.replica)?;
             let image = ConfigImage::decode(replica.image(id)?)?;
             routes::verify(r, id.version, &image.managed)?;
+            let primary = self
+                .current
+                .as_ref()
+                .is_some_and(|d| d.role.owner.as_ref() == Some(&self.name));
+            routes::verify_addresses(r, id.version, &image.local_addresses(&self.name, primary))?;
         }
         Ok(())
     }
@@ -271,11 +276,15 @@ impl<P: Peers> Node<P> {
     fn apply(&mut self, id: ImageRef, d: &Decision, gate: &dyn Gate, offline: bool) -> Result<()> {
         let image = ConfigImage::decode(lock(&self.replica)?.image(id)?)?;
         let primary = d.role.owner.as_ref() == Some(&self.name);
+        let local_addresses = image.local_addresses(&self.name, primary);
         let pending = primary && !offline && Self::pending(d).is_some();
         if self.log.applied == Some(id)
             && self.log.applying.is_none()
             && self.log.routes.as_ref().is_none_or(|r| {
-                (pending || r.journal.is_none())
+                (pending
+                    || r.journal.is_none()
+                        && r.addresses.as_ref().is_none_or(|a| a.journal.is_none()))
+                    && routes::verify_addresses(r, id.version, &local_addresses).is_ok()
                     && routes::verify(r, id.version, &image.managed).is_ok()
             })
         {
@@ -288,10 +297,15 @@ impl<P: Peers> Node<P> {
             let early = self.bounds.map(|b| b.early);
             // 上一版在仲裁已确认、本机尚未转正时，先接受它的写入回执再应用新候选。
             let previous = if pending
-                && records
-                    .journal
+                && (records
+                    .addresses
                     .as_ref()
+                    .and_then(|a| a.journal.as_ref())
                     .is_some_and(|j| j.version == d.confirmed.version)
+                    || records
+                        .journal
+                        .as_ref()
+                        .is_some_and(|j| j.version == d.confirmed.version))
             {
                 Some(ConfigImage::decode(
                     lock(&self.replica)?.image(d.confirmed)?,
@@ -345,6 +359,7 @@ impl<P: Peers> Node<P> {
                     &mut records,
                     d.confirmed.version,
                     &base.managed,
+                    &base.local_addresses(&self.name, primary),
                     false,
                     &mut save,
                     &mut permit,
@@ -354,11 +369,12 @@ impl<P: Peers> Node<P> {
                 &mut records,
                 id.version,
                 &image.managed,
+                &local_addresses,
                 pending,
                 save,
                 permit,
             )?;
-        } else if !image.managed.is_empty() {
+        } else if !image.managed.is_empty() || !local_addresses.is_empty() {
             return Err(err("missing local route ownership journal"));
         }
         // 全量回读失败时保留 applying，不能把部分结果写入历史成功记录。
@@ -486,23 +502,27 @@ impl<P: Peers> Node<P> {
         if d.role.owner.as_ref() != Some(&self.name) {
             self.open = None;
             // 已有候选仍待仲裁时，旧主不抢先撤下它。隔离端口和内核许可独立生效。
-            if Self::pending(&d).is_some_and(|r| {
-                self.log
-                    .routes
-                    .as_ref()
-                    .and_then(|s| s.journal.as_ref())
-                    .is_some_and(|j| j.version == r.ticket.candidate.version)
-            }) {
+            if self
+                .log
+                .routes
+                .as_ref()
+                .is_none_or(|r| r.addresses.is_none())
+                && Self::pending(&d).is_some_and(|r| {
+                    self.log
+                        .routes
+                        .as_ref()
+                        .and_then(|s| s.journal.as_ref())
+                        .is_some_and(|j| j.version == r.ticket.candidate.version)
+                })
+            {
                 return Ok(());
             }
             if self.log.applied != Some(d.confirmed)
                 || self.log.applying.is_some()
                 || self.readback(d.confirmed).is_err()
-                || self
-                    .log
-                    .routes
-                    .as_ref()
-                    .is_some_and(|r| r.journal.is_some())
+                || self.log.routes.as_ref().is_some_and(|r| {
+                    r.journal.is_some() || r.addresses.as_ref().is_some_and(|a| a.journal.is_some())
+                })
             {
                 let gate = self.io.standby_gate()?;
                 let now = self.sample()?;
@@ -614,6 +634,7 @@ impl<P: Peers> Node<P> {
             "gate":if self.open.is_some_and(|(_,_,e)|e.is_none_or(|e|Instant::now()<e)){"open"}else{"closed"},
             "route_phase":self.log.routes.as_ref().and_then(|r|r.journal.as_ref()).map(|j|j.phase),
             "route_conflicts":issues,
+            "address_state":self.log.routes.as_ref().and_then(|r|r.addresses.as_ref()),
             "conflicts":self.fault.as_ref().or(self.last_error.as_ref()).into_iter().collect::<Vec<_>>(),"unresolved_request":self.log.intent.as_ref().map(|op|&op.id)})
     }
     fn request_view(&self, id: &str, record: Option<&Record>, outcome: &str) -> Value {
@@ -693,19 +714,12 @@ impl<P: Peers> Node<P> {
                 role: Some(d.role),
             },
             routes: image.managed,
-            addresses: addresses.then(Default::default),
+            addresses: addresses.then(|| image.addresses.unwrap_or_default()),
         })?)
     }
     fn commit(&mut self, id: &str, proposal: Proposal, seconds: u64) -> Result<Value> {
         if !valid_request_id(id) {
             return Err(err("invalid request ID"));
-        }
-        if matches!(&proposal,Proposal::Routes(d) if d.addresses.is_some())
-            || matches!(&proposal,Proposal::File(config) if config.contains_key(crate::interfaces::address::KEY))
-        {
-            return Err(err(
-                "interface address writes require the HA address executor",
-            ));
         }
         if self.log.confirmations.contains_key(id) {
             return Err(err("request parameters differ"));
@@ -741,9 +755,12 @@ impl<P: Peers> Node<P> {
                         err("original edit baseline unavailable; query request status")
                     })?;
                     let baseline = ConfigImage::decode(base)?;
+                    let addr = draft.addresses.clone().or(baseline.addresses);
                     let config = draft.merge(baseline.config)?;
                     let managed = desired(&config, &baseline.managed)?;
-                    if digest(&ConfigImage::encode(&config, &managed)?) != r.ticket.candidate.digest
+                    if digest(&ConfigImage::encode_with_addresses(
+                        &config, &managed, addr,
+                    )?) != r.ticket.candidate.digest
                     {
                         return Err(err("request parameters differ"));
                     }
@@ -777,18 +794,41 @@ impl<P: Peers> Node<P> {
         }
         let base = lock(&self.replica)?.image(d.confirmed)?.to_vec();
         let baseline = ConfigImage::decode(&base)?;
-        let config = match proposal {
-            Proposal::File(config) => config,
+        let (config, addresses) = match proposal {
+            Proposal::File(config) => {
+                let addr = if config.contains_key(crate::interfaces::address::KEY) {
+                    Some(crate::interfaces::address::Intent::parse(&config)?)
+                } else {
+                    baseline.addresses.clone()
+                };
+                (config, addr)
+            }
             Proposal::Routes(draft) => {
                 draft.base.check(d.confirmed.version, Some(&d.role))?;
-                draft.merge(baseline.config)?
+                let addr = draft.addresses.clone().or(baseline.addresses.clone());
+                (draft.merge(baseline.config.clone())?, addr)
             }
         };
         let want = desired(&config, &baseline.managed)?;
         if let Some(r) = &self.log.routes {
             routes::preflight(r, &baseline.managed, &want)?;
         }
-        let bytes = ConfigImage::encode(&config, &want)?;
+        if let Some(a) = &addresses {
+            a.validate(&self.name, Some(lock(&self.replica)?.peer()))?;
+        }
+        let bytes = ConfigImage::encode_with_addresses(&config, &want, addresses)?;
+        if let Some(r) = &self.log.routes {
+            routes::verify_addresses(
+                r,
+                d.confirmed.version,
+                &baseline.local_addresses(&self.name, true),
+            )?;
+            routes::preflight_addresses(
+                r,
+                &ConfigImage::decode(&bytes)?.local_addresses(&self.name, true),
+                &want,
+            )?;
+        }
         let register = Command::Register {
             caller: d.role.clone(),
             request: id.into(),

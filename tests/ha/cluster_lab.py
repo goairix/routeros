@@ -148,6 +148,63 @@ def topology(lab, managed=False):
     candidate_probes(lab, managed)
 
 
+def shared_addresses_follow_fenced_owner(lab):
+    address_handover(lab, expire=False)
+
+
+def shared_addresses_expire_after_takeover(lab):
+    address_handover(lab, expire=True)
+
+
+def address_handover(lab, expire):
+    node_addr = lambda host: {"dev": "eth1", "cidr": f"10.31.1.{host}/24"}
+    vips = ["10.31.1.99", "fd42:1::99"]
+    config = {"interface_addresses": {"format": 1, "nodes": {"A": [node_addr(11)], "B": [node_addr(12)]}, "virtual": []}}
+    base = lab.commit(config, "node-addresses")
+    lab.confirm(base)
+
+    def addresses(n):
+        link = json.loads(lab.ip(n, "-j", "addr", "show", "dev", "eth1").stdout)[0]
+        return {a["local"] for a in link["addr_info"]}
+
+    def probe(n):
+        for fam, vip in zip(["-4", "-6"], vips):
+            lab.ip("x", fam, "neigh", "flush", "to", vip, "dev", "eth1")
+            run("ip", "netns", "exec", lab.names["x"], "ping", fam, "-c", "1", "-W", "2", vip)
+            neigh = json.loads(lab.ip("x", "-j", fam, "neigh", "show", "to", vip).stdout)
+            assert len(neigh) == 1 and neigh[0]["lladdr"] == lab.mac(1, n), neigh
+
+    assert "10.31.1.11" in addresses("a") and "10.31.1.12" in addresses("b")
+    config["interface_addresses"]["virtual"] = [{"dev":"eth1","cidr":vips[0]+"/24"},{"dev":"eth1","cidr":vips[1]+"/64"}]
+    # 对端任一待接管的 VIP 已被占用，整次提交就应在激活前被拒绝。
+    lab.ip("b", "addr", "add", vips[0]+"/24", "dev", "eth1")
+    lab.commit(config, "occupied-vip", ok=False)
+    assert vips[0] not in addresses("a")
+    lab.ip("b", "addr", "del", vips[0]+"/24", "dev", "eth1")
+    version = lab.commit(config, "shared-vips", seconds=12 if expire else 45)
+    deadline = lab.status_of("a")["deadline_ms"]
+    probe(1)
+    assert not set(vips) & addresses("b")
+    lab.stop(lab.nodes["a"])
+    lab.promote("B", 2)
+    await_state(lab,"b",version)
+    assert lab.status_of("b")["deadline_ms"] == deadline
+    probe(2)
+    assert lab.cli("ha", "rejoin", "--node", "A", check=False).returncode
+    if expire:
+        await_state(lab,"b",base)
+        assert not set(vips) & addresses("b")
+    else:
+        lab.call("b", "confirm", str(version))
+    lab.start_node("a")
+    wait(lambda: not set(vips) & addresses("a"))
+    lab.cli("ha", "rejoin", "--node", "A")
+    assert "10.31.1.11" in addresses("a") and "10.31.1.12" in addresses("b")
+    assert "10.31.1.12" not in addresses("a") and "10.31.1.11" not in addresses("b")
+    if not expire:
+        probe(2)
+
+
 def address_plan_selects_node_and_virtual(lab):
     path = lab.root / "addresses.json"
     rows = {

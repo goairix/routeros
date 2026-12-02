@@ -1,4 +1,5 @@
 //! 在节点绑定的网络空间内执行路由事务。复制正文只含逻辑条目，本机日志才证明内核管理权。
+use crate::interfaces::{address::Address, recovery as addresses};
 use crate::routes::{
     Backend, Installed, Route,
     linux::{self, Linux},
@@ -70,7 +71,7 @@ pub(super) fn preflight(r: &Records, base: &[Route], want: &[Route]) -> Result<(
     Ok(())
 }
 /// 沿仲裁选定的版本推进。候选时期保留 before/after 到终态，已确认的同版只回读并转正。
-pub(super) fn converge(
+fn converge_routes(
     r: &mut Records,
     version: u64,
     want: &[Route],
@@ -129,6 +130,136 @@ pub(super) fn converge(
         (backend.0.borrow_mut())()?;
         r.owned = j.desired;
         r.journal = None;
+        save(r)?;
+    }
+    Ok(())
+}
+fn same_addresses(items: &[addresses::Installed], want: &[Address]) -> bool {
+    items.len() == want.len() && items.iter().all(|i| want.contains(&i.address))
+}
+/// 核对目标地址、旧地址撤销和每笔回执；相同版本也可能因主备角色变化而需要重新应用。
+pub(super) fn verify_addresses(r: &Records, version: u64, want: &[Address]) -> Result<()> {
+    let Some(a) = &r.addresses else {
+        return if want.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::other("missing local address receipts"))
+        };
+    };
+    if let Some(j) = &a.journal {
+        if j.version == version && same_addresses(&j.desired, want) {
+            return j.verify();
+        }
+    } else if same_addresses(&a.owned, want) {
+        return addresses::verify(&a.owned);
+    }
+    Err(Error::other("local address intent differs from target"))
+}
+/// 两端各自核对未来接管所需的全部地址，包括当前备机尚不启用的 VIP。
+pub(super) fn preflight_addresses(r: &Records, want: &[Address], routes: &[Route]) -> Result<()> {
+    if want.is_empty() && r.addresses.is_none() {
+        return Ok(());
+    }
+    let removed = r
+        .owned
+        .iter()
+        .filter(|i| !routes.contains(&i.route))
+        .map(|i| i.route.clone())
+        .collect::<Vec<_>>();
+    r.addresses
+        .clone()
+        .unwrap_or_default()
+        .prepare(0, want, &removed)?;
+    Ok(())
+}
+fn address_stage(
+    r: &mut Records,
+    add: bool,
+    undo: bool,
+    save: &mut impl FnMut(&Records) -> Result<()>,
+    permit: &mut impl FnMut() -> Result<()>,
+) -> Result<Result<()>> {
+    let Some(mut journal) = r.addresses.as_ref().and_then(|a| a.journal.clone()) else {
+        return Ok(Ok(()));
+    };
+    journal.run(
+        add,
+        undo,
+        |p| {
+            r.addresses.as_mut().unwrap().journal = Some(p.clone());
+            save(r)
+        },
+        permit,
+    )
+}
+/// 退回旧目标时先恢复已撤地址，再恢复依赖路由，再撤候选地址；新目标按反向次序安装。
+pub(super) fn converge(
+    r: &mut Records,
+    version: u64,
+    want: &[Route],
+    addresses: &[Address],
+    pending: bool,
+    mut save: impl FnMut(&Records) -> Result<()>,
+    mut permit: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    if r.addresses.is_none() && addresses.is_empty() {
+        return converge_routes(r, version, want, pending, save, permit);
+    }
+    context(r)?;
+    permit()?;
+    if r.addresses
+        .as_ref()
+        .and_then(|a| a.journal.as_ref())
+        .is_some_and(|j| j.version != version || !same_addresses(&j.desired, addresses))
+    {
+        let restored = address_stage(r, false, true, &mut save, &mut permit)?;
+        let mut clean = true;
+        if let Some(mut j) = r.journal.clone()
+            && j.version != version
+        {
+            let backend = Checked(RefCell::new(&mut permit));
+            clean = recovery::rollback(&backend, &mut j, |p| {
+                r.journal = Some(p.clone());
+                save(r)
+            })?;
+            if clean {
+                r.journal = None;
+                save(r)?
+            }
+        }
+        let withdrawn = address_stage(r, true, true, &mut save, &mut permit)?;
+        restored?;
+        withdrawn?;
+        if !clean {
+            return Err(Error::other("route rollback has unresolved conflicts"));
+        }
+        r.addresses.as_mut().unwrap().journal = None;
+        save(r)?;
+    }
+    if r.addresses.as_ref().is_none_or(|a| a.journal.is_none()) {
+        let removed = r
+            .owned
+            .iter()
+            .filter(|i| !want.contains(&i.route))
+            .map(|i| i.route.clone())
+            .collect::<Vec<_>>();
+        let a = r.addresses.get_or_insert_with(Default::default);
+        let j = a.prepare(version, addresses, &removed)?;
+        if !j.changes.is_empty() {
+            a.journal = Some(j);
+            save(r)?
+        }
+    }
+    address_stage(r, true, false, &mut save, &mut permit)??;
+    converge_routes(r, version, want, pending, &mut save, &mut permit)?;
+    address_stage(r, false, false, &mut save, &mut permit)??;
+    verify_addresses(r, version, addresses)?;
+    if !pending
+        && let Some(a) = &mut r.addresses
+        && let Some(j) = a.journal.take()
+    {
+        permit()?;
+        a.owned = j.desired;
         save(r)?;
     }
     Ok(())

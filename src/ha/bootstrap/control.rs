@@ -126,6 +126,18 @@ pub(super) fn serve(dir: &Path, cfg: Config, store: Store, seed: Checkpoint) -> 
             return status(&authority);
         }
         let parked = fencer.park(i, &topology)?;
+        {
+            let mut vips = std::collections::BTreeSet::new();
+            for (idx, n) in cfg.nodes.iter().enumerate() {
+                vips.extend(super::super::replica::Replica::virtual_ips(
+                    &n.dir,
+                    &cfg.cluster,
+                    &n.id,
+                    &ids[1 - idx],
+                )?);
+            }
+            fencer.check_standby_addresses(i, &vips)?;
+        }
         if rejoin {
             fencer.reconnect(i, &topology, &parked, None)?;
         } else {

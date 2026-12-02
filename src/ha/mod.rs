@@ -6,7 +6,8 @@
 //! 并持久记录决定。[`node`] 串行协调配置提交、限时确认和到期恢复。换任后，节点重新采样并沿用原截止时间。
 //!
 //! [`ConfigImage`] 包含配置和已核实的受管路由集合，两端对传输的原始字节计算 [`digest`]。
-//! 两端在各自命名空间预检双栈静态路由。备机在关闭转发时追平已确认基线后才能出具回执。
+//! 地址意图分别列出普通节点地址和共享 VIP；ifindex、MAC 及写入回执只保存在本节点。
+//! 两端在各自命名空间预检双栈地址和静态路由。备机在关闭转发时追平已确认基线后才能出具回执。
 //! 节点按本机接口身份和逐键日志写入、回读与恢复；仲裁确认同一候选时沿用已有内核条目。
 //!
 //! 在 Linux 隔离实验中，`gate` 通过内核限时集合控制节点双栈转发。仲裁器先关闭并回读
@@ -31,25 +32,55 @@ pub struct ConfigImage {
     pub config: Config,
     /// 经核实的受管集合，按规范前缀和 metric 排序。
     pub managed: Vec<Route>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addresses: Option<crate::interfaces::address::Intent>,
 }
 
 impl ConfigImage {
     /// 单次编码保留普通 JSON 的数值和数组顺序，只对受管集合规范化。
     pub fn encode(config: &Config, managed: &[Route]) -> Result<Vec<u8>> {
+        Self::encode_with_addresses(config, managed, None)
+    }
+    /// 地址能力单独标记。旧正文保留原字节和摘要，任意 config 字段都不能产生所有权。
+    pub fn encode_with_addresses(
+        config: &Config,
+        managed: &[Route],
+        mut addresses: Option<crate::interfaces::address::Intent>,
+    ) -> Result<Vec<u8>> {
+        if let Some(a) = &mut addresses {
+            a.canonicalize();
+        }
         let mut managed = managed.to_vec();
         normalize_routes(&mut managed)?;
         managed.sort_by(|a, b| a.key().cmp(&b.key()));
         Ok(serde_json::to_vec(&Self {
-            format: 1,
+            format: if addresses.is_some() { 2 } else { 1 },
+            addresses,
             config: config.clone(),
             managed,
         })?)
     }
 
+    /// 当前节点只应用自己的普通地址，持有业务任期时再加入共享地址。
+    pub(super) fn local_addresses(
+        &self,
+        node: &str,
+        active: bool,
+    ) -> Vec<crate::interfaces::address::Address> {
+        self.addresses
+            .iter()
+            .flat_map(|a| {
+                a.node_addresses(node)
+                    .iter()
+                    .chain(a.vip.iter().filter(|_| active))
+            })
+            .cloned()
+            .collect()
+    }
     /// 接收端在校验原始字节摘要后解析，拒绝未知格式及非规范受管集合。
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let image: Self = serde_json::from_slice(bytes)?;
-        if image.format != 1 {
+        if image.format != if image.addresses.is_some() { 2 } else { 1 } {
             return Err(Error::other("unsupported config image format"));
         }
         let mut normalized = image.managed.clone();

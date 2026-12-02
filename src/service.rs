@@ -953,6 +953,7 @@ impl ArbiterSocket {
         &self,
         wait: Duration,
         members: (&str, &str),
+        address_records: Option<addresses::Records>,
         handle: impl FnOnce(Request) -> Result<Value>,
     ) -> Result<()> {
         match self.0.recv_timeout(wait) {
@@ -962,7 +963,7 @@ impl ArbiterSocket {
                         config,
                         members.0.into(),
                         Some(members.1.into()),
-                        Default::default(),
+                        address_records.unwrap_or_default(),
                     ),
                     Request::InterfaceShow { name } => Reply::Interfaces(name),
                     other => handle(other)

@@ -16,6 +16,8 @@ macro_rules! cluster_cases {
 
 cluster_cases!(
     address_plan_selects_node_and_virtual,
+    shared_addresses_follow_fenced_owner,
+    shared_addresses_expire_after_takeover,
     interface_inventory_is_node_local,
     interactive_commit_and_confirm_after_takeover,
     cancelled_receipt_cannot_reactivate_after_restart,
