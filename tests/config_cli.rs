@@ -296,3 +296,53 @@ fn route_editor_rejects_stale_baseline_and_ignores_legacy_routes() {
     );
     assert_eq!(lab.ok(&["status"])["confirmed_version"], 8);
 }
+
+/// 命令经过实际二进制及 Unix socket。只编辑或脚本报错都不应触发提交。
+#[test]
+fn shell_edits_private_normalized_routes_and_stops_on_script_errors() {
+    let lab = Lab::new();
+    let shell = |lines: &str| {
+        use std::process::Stdio;
+        let mut child = lab
+            .cmd()
+            .arg("shell")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(lines.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let out = shell(
+        "configure\nset routing static 2001:0db8:9::/64 metric 0 via fe80::1 dev wan0\nset routing static 2001:db8:9::/64 metric 5 dev wan1\ncompare\ndelete routing static 2001:0db8:9::/64 metric 0\ncompare\ndiscard\ncompare\n",
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let diff = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        diff.matches("+ set routing static 2001:db8:9::/64 metric 1024 via fe80::1 dev wan0")
+            .count(),
+        1
+    );
+    assert_eq!(
+        diff.matches("+ set routing static 2001:db8:9::/64 metric 5 dev wan1")
+            .count(),
+        2
+    );
+    assert!(diff.contains("没有未提交的变更"));
+    let bad = shell(
+        "configure\nset routing static 192.0.2.1/24 metric 1 dev wan0\ncommit --confirm-within 10s\n",
+    );
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid network"));
+    assert_eq!(lab.ok(&["status"])["current_version"], 0);
+}

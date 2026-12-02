@@ -37,9 +37,9 @@ impl Route {
         self.destination.contains(':')
     }
 
-    fn normalize(&mut self) -> Result<()> {
-        let (addr, len) = self
-            .destination
+    /// 将输入的前缀与优先级转换为内核路由键，供编辑和删除使用。
+    pub fn canonical_key(destination: &str, metric: u32) -> Result<(String, u32)> {
+        let (addr, len) = destination
             .split_once('/')
             .ok_or_else(|| Error::other("destination requires CIDR length"))?;
         let addr: IpAddr = addr.parse().map_err(Error::other)?;
@@ -51,6 +51,18 @@ impl Route {
         if len > bits || n & (u128::MAX.checked_shr(128 - (bits - len)).unwrap_or(0)) != 0 {
             return Err(Error::other("invalid network address or prefix length"));
         }
+        // Linux 把 IPv6 的零优先级转换为默认值 1024。
+        let metric = if addr.is_ipv6() && metric == 0 {
+            1024
+        } else {
+            metric
+        };
+        Ok((format!("{addr}/{len}"), metric))
+    }
+
+    /// 核对接口、下一跳地址族及目的前缀，成功后使用规范化的路由键。
+    pub fn normalize(&mut self) -> Result<()> {
+        let (destination, metric) = Self::canonical_key(&self.destination, self.metric)?;
         if self.dev.is_empty()
             || self.dev.len() > 15
             || self.dev.contains(['/', ':', '\0'])
@@ -58,14 +70,11 @@ impl Route {
         {
             return Err(Error::other("invalid interface name"));
         }
-        if self.via.is_some_and(|v| v.is_ipv4() != addr.is_ipv4()) {
+        if self.via.is_some_and(|v| v.is_ipv6() != self.v6()) {
             return Err(Error::other("gateway and destination families differ"));
         }
-        // Linux maps user-supplied IPv6 priority zero to the default metric.
-        if addr.is_ipv6() && self.metric == 0 {
-            self.metric = 1024;
-        }
-        self.destination = format!("{addr}/{len}");
+        self.destination = destination;
+        self.metric = metric;
         Ok(())
     }
 }

@@ -1,3 +1,5 @@
+mod cli;
+
 use routeros::service::{self, FRAME_LIMIT, Request};
 use std::{
     env,
@@ -7,7 +9,7 @@ use std::{
     process::ExitCode,
 };
 
-const USAGE: &str = "routeros --state-dir DIR {serve | ha init --config FILE | ha arbiter | ha promote --node ID | ha rejoin --node ID | status [--request-id ID] | route show | route reconcile | confirm ID [--request-id ID] | commit --file PATH --confirm-within 30s [--request-id ID]}";
+const USAGE: &str = "routeros --state-dir DIR {serve | shell | ha init --config FILE | ha arbiter | ha promote --node ID | ha rejoin --node ID | status [--request-id ID] | route show | route reconcile | confirm ID [--request-id ID] | commit --file PATH --confirm-within 30s [--request-id ID]}";
 
 /// serve 在本进程管理配置；其他子命令读入参数并联系同一状态目录的服务。
 fn run() -> Result<()> {
@@ -60,6 +62,7 @@ fn run() -> Result<()> {
                 Request::Rejoin { node, expected }
             }
         }
+        (Some("shell"), []) => return cli::shell(dir),
         (Some("serve"), []) => return service::serve(dir),
         (Some("status"), []) => Request::Status,
         (Some("route"), [action]) if action == "show" => Request::RouteShow,
@@ -73,11 +76,7 @@ fn run() -> Result<()> {
         (Some("commit"), [file, path, window, seconds])
             if file == "--file" && window == "--confirm-within" =>
         {
-            let seconds = seconds
-                .to_str()
-                .and_then(|s| s.strip_suffix('s'))
-                .and_then(|s| s.parse().ok())
-                .ok_or_else(|| Error::other("expected positive integer seconds, e.g. 30s"))?;
+            let seconds = parse_seconds(seconds.to_str().unwrap_or_default())?;
             let mut buf = Vec::new();
             File::open(path)?
                 .take((FRAME_LIMIT + 1) as u64)
@@ -92,11 +91,26 @@ fn run() -> Result<()> {
         }
         _ => return Err(Error::other(USAGE)),
     };
+    println!("{}", call_cli(dir, req, explicit)?);
+    Ok(())
+}
+
+/// 文件提交和交互提交都要求显式给出以秒为单位的正数期限。
+fn parse_seconds(value: &str) -> Result<u64> {
+    value
+        .strip_suffix('s')
+        .and_then(|s| s.parse().ok())
+        .filter(|s| *s > 0)
+        .ok_or_else(|| Error::other("expected positive integer seconds, e.g. 30s"))
+}
+
+/// HA 写操作先报告可跨会话查询的请求标识，再把请求交给节点。
+fn call_cli(dir: &Path, req: Request, explicit: Option<String>) -> Result<serde_json::Value> {
     let req = match req {
         Request::Status if explicit.is_some() => Request::Lookup {
             request: explicit.unwrap(),
         },
-        Request::Commit { .. } | Request::Confirm { .. }
+        Request::Commit { .. } | Request::CommitRoutes { .. } | Request::Confirm { .. }
             if explicit.is_some() || routeros::ha::bootstrap::candidate_node(dir)? =>
         {
             use ring::rand::{SecureRandom, SystemRandom};
@@ -119,6 +133,11 @@ fn run() -> Result<()> {
                     config,
                     seconds,
                 },
+                Request::CommitRoutes { draft, seconds, .. } => Request::CommitRoutes {
+                    draft,
+                    seconds,
+                    request: Some(id),
+                },
                 Request::Confirm { id: version } => Request::HaConfirm {
                     request: id,
                     id: version,
@@ -128,8 +147,7 @@ fn run() -> Result<()> {
         }
         r => r,
     };
-    println!("{}", service::call(dir, req)?);
-    Ok(())
+    service::call(dir, req)
 }
 
 fn main() -> ExitCode {
