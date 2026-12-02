@@ -21,6 +21,7 @@
 
 ```text
 $ routeros --state-dir /var/lib/routeros shell
+router> show interfaces wan0
 router> show route
 router> configure
 router(config)> set routing static 198.51.100.0/24 metric 100 via 192.0.2.1 dev wan0
@@ -31,6 +32,8 @@ router(config)> commit --confirm-within 30s
 router(config)> run show route
 router(config)> confirm 42
 ```
+
+用 `show interfaces` 列出当前节点的全部接口，包括没有地址的接口。输入 `show interfaces wan0` 只查一个出口。配置模式用 `run show interfaces wan0`。批处理入口是 `routeros --state-dir DIR interface show [NAME]`。成功时均返回 iproute2 JSON 数组。查看 `ifname`、`ifindex`、`mtu` 和链路层地址 `address` 来核对设备。`flags` 中的 `UP` 表示管理员已启用接口，`operstate` 给出当前运行状态。`addr_info` 中的 `family`、`local`、`prefixlen` 分别给出地址族、本机地址和前缀长度。双机部署时，状态目录决定查询哪一台节点。[接口查询实现](../src/interfaces/mod.rs)
 
 - **查什么。** `show route` 查询内核实况，标明地址族、表、前缀、出口、metric 和管理归属。`compare` 展示草稿相对打开时基线的改动。配置模式中的 `run show …` 执行运行态查询。双机模式下 `show ha` 显示节点、任期、应用状态和转发门禁，`show transaction --request-id ID` 展示仲裁决定与本机应用状态，对应批处理 `status --request-id ID`。
 - **改什么。** 路由以地址族、主表、前缀和 metric 区分。`delete routing static 198.51.100.0/24 metric 100` 只从草稿移除这个受管条目。保留其他 metric 的条目和未编辑的 JSON 字段。CLI 中 `metric` 表示内核优先级，动态协议的管理距离另设字段。[FRR 对内核 metric 的说明](https://docs.frrouting.org/en/stable-10.4/zebra.html)
