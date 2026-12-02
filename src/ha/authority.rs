@@ -15,6 +15,7 @@ use std::{
 pub struct Role {
     pub cluster: String,
     pub term: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub owner: Option<String>,
 }
 
@@ -56,8 +57,11 @@ pub enum Phase {
     Registered,
     /// 双份正文就绪，已准许在原窗口内应用。
     Pending,
+    /// 已成为后续事务的基线。
     Confirmed,
+    /// 在到期前被显式撤销，或登记期间发生了换任。
     Cancelled,
+    /// 仲裁器已持久判定窗口结束。
     Expired,
 }
 impl Phase {
@@ -77,6 +81,7 @@ pub struct Record {
 /// 进程内命令。调用层须用已认证端点确定 caller，换任只允许隔离控制器提交。
 #[derive(Clone, Debug)]
 pub enum Command {
+    /// 在当前已确认基线上预留版本及绝对期限。
     Register {
         caller: Role,
         request: String,
@@ -84,10 +89,9 @@ pub enum Command {
         candidate: [u8; 32],
         seconds: u64,
     },
-    Activate {
-        caller: Role,
-        receipt: Receipt,
-    },
+    /// 核对备机回执后准许候选生效。
+    Activate { caller: Role, receipt: Receipt },
+    /// 当前主机在窗口内将已激活版本转为基线。
     Confirm {
         caller: Role,
         request: String,
@@ -101,15 +105,11 @@ pub enum Command {
         expected: Phase,
     },
     /// 在调用方已隔离旧主和新主后，用旧授权作 CAS。
-    Handover {
-        previous: Role,
-        next: String,
-    },
+    Handover { previous: Role, next: String },
     /// 定时器串行推进时间，可在没有 CLI 连接时触发到期。
     Tick,
-    Lookup {
-        request: String,
-    },
+    /// 读取指定标识的决定，未知标识不等于请求已失败。
+    Lookup { request: String },
 }
 
 /// 独立核实的最后状态指纹，绑定任期、版本高水位、历史和时间预算。
@@ -123,7 +123,7 @@ pub struct Decision {
     pub confirmed: ImageRef,
     pub high_water: u64,
     pub record: Option<Record>,
-    /// 仅在返回当前在途请求且时间可信时存在。
+    /// 裁决采样时的剩余毫秒。节点须扣除往返耗时，不能从收到回复时重新计时。
     pub remaining_ms: Option<u64>,
     pub checkpoint: Checkpoint,
 }
@@ -197,6 +197,7 @@ impl Ledger {
         for (index, r) in self.records.iter().enumerate() {
             let t = &r.ticket;
             let window_ms = duration_ms(t.seconds)?;
+            // 每次只能交给另一台节点，因此相隔偶数个任期时持有者相同。
             let same_owner = (self.role.term % 2) == (t.origin.term % 2);
             if t.origin.cluster != self.role.cluster
                 || t.origin.term == 0
@@ -245,6 +246,8 @@ pub struct Authority {
     ledger: Ledger,
     checkpoint: Checkpoint,
     frozen: bool,
+    /// 时间收紧写入失败时先重试原样本，防止墙钟回拨后恢复已耗预算。
+    retry_clock: Option<ClockSample>,
 }
 
 impl Authority {
@@ -278,13 +281,8 @@ impl Authority {
             ledger,
             checkpoint,
             frozen: false,
+            retry_clock: None,
         })
-    }
-    /// 离线检查只供核对现场。此指纹本身不能证明文件是最后有效副本。
-    pub fn inspect(store: &Store) -> Result<Checkpoint> {
-        let ledger: Ledger = store.read_ha(HaSnapshot::Authority)?;
-        ledger.validate()?;
-        ledger.checkpoint()
     }
     /// expected 必须来自独立可信的最后决定或人工核实，不可从待恢复文件自行推导。
     pub fn open(store: Store, expected: &Checkpoint) -> Result<Self> {
@@ -302,6 +300,7 @@ impl Authority {
             ledger,
             checkpoint,
             frozen: false,
+            retry_clock: None,
         })
     }
     fn save(&mut self, next: Ledger) -> Result<()> {
@@ -322,58 +321,19 @@ impl Authority {
                 "authority durability unknown; reopen with verified evidence",
             ));
         }
-        // 终态查询不依赖另一笔在途事务的时钟可信度。
-        if let Command::Lookup { request } = &command {
-            let index = self.ledger.find(request)?;
-            if !self.ledger.records[index].phase.live() {
-                return Ok(self.reply(Some(index), None));
-            }
+        let active = self.live_index();
+        if let Some(sample) = self.retry_clock.take() {
+            self.advance(&sample, false)?;
         }
-        let mut remaining = None;
-        if let Some(current) = &self.ledger.window {
-            let deadline = self.ledger.records.last().unwrap().ticket.deadline_ms;
-            let (window, left) = current.sample(deadline, &now)?;
-            remaining = Some(left);
-            if window != *current || left == 0 {
-                let mut next = self.ledger.clone();
-                if left == 0 {
-                    next.records.last_mut().unwrap().phase = Phase::Expired;
-                    next.window = None;
-                    remaining = None;
-                } else {
-                    next.window = Some(window);
-                }
-                self.save(next)?;
-            }
-        }
+        let history_only = matches!(&command, Command::Lookup { request }
+            if self.ledger.find(request).is_ok_and(|i| !self.ledger.records[i].phase.live()));
+        let remaining = self.advance(&now, history_only)?;
         match command {
-            Command::Tick => Ok(self.reply(self.live_index(), remaining)),
+            Command::Tick => Ok(self.reply(active, remaining)),
             Command::Lookup { request } => {
                 Ok(self.reply(Some(self.ledger.find(&request)?), remaining))
             }
-            Command::Handover { previous, next } => {
-                if previous != self.ledger.role
-                    || !self.ledger.nodes.contains(&next)
-                    || previous.owner.as_ref() == Some(&next)
-                {
-                    return Err(Error::other("invalid handover or stale term"));
-                }
-                let mut state = self.ledger.clone();
-                state.role.term = previous
-                    .term
-                    .checked_add(1)
-                    .ok_or_else(|| Error::other("term exhausted"))?;
-                state.role.owner = Some(next);
-                let index = self.live_index();
-                if let Some(i) = index
-                    && state.records[i].phase == Phase::Registered
-                {
-                    state.records[i].phase = Phase::Cancelled;
-                    state.window = None;
-                }
-                self.save(state)?;
-                Ok(self.reply(index, remaining))
-            }
+            Command::Handover { previous, next } => self.handover(previous, next, remaining),
             Command::Register {
                 caller,
                 request,
@@ -469,6 +429,62 @@ impl Authority {
                 self.transition(i, expected, Phase::Cancelled, remaining)
             }
         }
+    }
+    /// 新任期与准备中请求的撤销，在同一次替换中成为持久决定。
+    fn handover(
+        &mut self,
+        previous: Role,
+        next: String,
+        remaining: Option<u64>,
+    ) -> Result<Decision> {
+        if previous != self.ledger.role
+            || !self.ledger.nodes.contains(&next)
+            || previous.owner.as_ref() == Some(&next)
+        {
+            return Err(Error::other("invalid handover or stale term"));
+        }
+        let mut state = self.ledger.clone();
+        state.role.term = previous
+            .term
+            .checked_add(1)
+            .ok_or_else(|| Error::other("term exhausted"))?;
+        state.role.owner = Some(next);
+        let index = self.live_index();
+        if let Some(i) = index
+            && state.records[i].phase == Phase::Registered
+        {
+            state.records[i].phase = Phase::Cancelled;
+            state.window = None;
+        }
+        self.save(state)?;
+        Ok(self.reply(index, remaining))
+    }
+
+    /// 时间证据不足时仍可查询既有终态。写盘失败则对所有请求返回错误。
+    fn advance(&mut self, now: &ClockSample, history_only: bool) -> Result<Option<u64>> {
+        let Some(current) = &self.ledger.window else {
+            return Ok(None);
+        };
+        let deadline = self.ledger.records.last().unwrap().ticket.deadline_ms;
+        let (window, left) = match current.sample(deadline, now) {
+            Err(_) if history_only => return Ok(None),
+            result => result?,
+        };
+        if left > 0 && window == *current {
+            return Ok(Some(left));
+        }
+        let mut next = self.ledger.clone();
+        if left == 0 {
+            next.records.last_mut().unwrap().phase = Phase::Expired;
+            next.window = None;
+        } else {
+            next.window = Some(window);
+        }
+        if let Err(e) = self.save(next) {
+            self.retry_clock = Some(now.clone());
+            return Err(e);
+        }
+        Ok((left > 0).then_some(left))
     }
     fn live_index(&self) -> Option<usize> {
         self.ledger.live().map(|_| self.ledger.records.len() - 1)

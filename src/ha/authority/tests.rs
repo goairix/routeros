@@ -301,18 +301,25 @@ fn uncertain_write_stops_replies_and_restored_evidence_must_match() {
     assert!(a.decide(promote(1, Some("A"), "B"), clock(3)).is_err());
     drop(a);
     assert!(lab.open(&registered).is_err());
-    // 模拟完成外部核实。旧证据不能代替最后决定。
-    let store = Store::open_existing(&lab.0).unwrap();
-    let inspected = Authority::inspect(&store).unwrap();
-    drop(store);
-    let mut a = lab.open(&inspected).unwrap();
+    // 在另一个目录重放独立核实的决定，不从待恢复的磁盘推导可信证据。
+    let witness = Lab::new();
+    let mut reference = witness.create();
+    let receipt = start(&mut reference);
+    let expected = reference
+        .decide(activate(&receipt), clock(2))
+        .unwrap()
+        .checkpoint;
+    let mut store = Store::open_existing(&lab.0).unwrap();
+    store.fail_directory_sync = true;
+    assert!(Authority::open(store, &expected).is_err());
+    let mut a = lab.open(&expected).unwrap();
     assert_eq!(
         phase(lookup(&mut a, "r", clock(3)).unwrap()),
         Phase::Pending
     );
     drop(a);
     fs::write(&path, &old).unwrap();
-    assert!(lab.open(&inspected).is_err());
+    assert!(lab.open(&expected).is_err());
     assert_eq!(fs::read(&path).unwrap(), old);
 }
 
@@ -409,4 +416,134 @@ fn linux_boot_clock_survives_process_restart() {
         .status()
         .unwrap();
     assert!(child.success());
+}
+
+#[test]
+fn historical_lookup_observes_wall_deadline_of_active_transaction() {
+    let lab = Lab::new();
+    let mut a = lab.create();
+    let old = start(&mut a);
+    a.decide(cancel(&old, Phase::Registered), clock(0)).unwrap();
+    let t = a
+        .decide(register("live"), clock(0))
+        .unwrap()
+        .record
+        .unwrap()
+        .ticket;
+    a.decide(activate(&t), clock(1)).unwrap();
+    // 查询旧请求时墙钟先到 D，随后回拨。当前候选也已过期。
+    assert_eq!(
+        phase(
+            lookup(
+                &mut a,
+                "r",
+                ClockSample {
+                    wall_ms: t.deadline_ms,
+                    ..clock(2)
+                }
+            )
+            .unwrap()
+        ),
+        Phase::Cancelled
+    );
+    assert!(a.decide(confirm(&t, primary()), clock(3)).is_err());
+    assert_eq!(
+        phase(lookup(&mut a, "live", clock(3)).unwrap()),
+        Phase::Expired
+    );
+}
+
+#[test]
+fn retry_clock_write_before_accepting_confirmation() {
+    let lab = Lab::new();
+    let mut a = lab.create();
+    let t = start(&mut a);
+    a.decide(activate(&t), clock(1)).unwrap();
+    fs::create_dir(lab.0.join("state.tmp")).unwrap();
+    assert!(
+        a.decide(
+            Command::Tick,
+            ClockSample {
+                wall_ms: t.deadline_ms,
+                ..clock(2)
+            }
+        )
+        .is_err()
+    );
+    fs::remove_dir(lab.0.join("state.tmp")).unwrap();
+    assert!(a.decide(confirm(&t, primary()), clock(3)).is_err());
+    assert_eq!(
+        phase(lookup(&mut a, "r", clock(3)).unwrap()),
+        Phase::Expired
+    );
+}
+
+#[test]
+fn tick_reports_the_transaction_that_expired() {
+    let lab = Lab::new();
+    let mut a = lab.create();
+    let t = start(&mut a);
+    let d = a.decide(Command::Tick, clock(10_000)).unwrap();
+    assert_eq!(d.remaining_ms, None);
+    let record = d.record.unwrap();
+    assert_eq!(record.phase, Phase::Expired);
+    assert_eq!(record.ticket, t);
+}
+
+#[test]
+fn receipts_bind_peer_cluster_and_both_image_identities() {
+    let lab = Lab::new();
+    let mut a = lab.create();
+    let t = start(&mut a);
+    let Command::Activate { receipt, .. } = activate(&t) else {
+        unreachable!()
+    };
+    let mut invalid = vec![receipt.clone(); 5];
+    invalid[0].node = "A".into();
+    invalid[1].ticket.origin.cluster = "other".into();
+    invalid[2].ticket.candidate.digest = [3; 32];
+    invalid[3].ticket.deadline_ms += 1;
+    invalid[4].ticket.base.version += 1;
+    for receipt in invalid {
+        assert!(
+            a.decide(
+                Command::Activate {
+                    caller: primary(),
+                    receipt
+                },
+                clock(1)
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(
+        phase(lookup(&mut a, "r", clock(1)).unwrap()),
+        Phase::Registered
+    );
+    let d = a.decide(activate(&t), clock(1)).unwrap();
+    drop(a);
+    let mut a = lab.open(&d.checkpoint).unwrap();
+    let d = a.decide(confirm(&t, primary()), clock(2)).unwrap();
+    assert_eq!(d.confirmed, t.candidate);
+    assert!(a.decide(register("stale-baseline"), clock(2)).is_err());
+}
+
+#[test]
+fn exhausted_counter_never_wraps_or_grants_a_new_version() {
+    let lab = Lab::new();
+    let mut a = Authority::create(
+        Store::open(&lab.0).unwrap(),
+        "lab".into(),
+        ["A".into(), "B".into()],
+        baseline(),
+        u64::MAX,
+    )
+    .unwrap();
+    assert!(a.decide(register("unowned"), clock(0)).is_err());
+    let d = a.decide(promote(0, None, "A"), clock(0)).unwrap();
+    assert!(a.decide(register("overflow"), clock(0)).is_err());
+    assert_eq!(
+        a.decide(Command::Tick, clock(0)).unwrap().checkpoint,
+        d.checkpoint
+    );
 }
