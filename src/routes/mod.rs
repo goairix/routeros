@@ -6,7 +6,8 @@
 //! [`linux::Linux`] 实现 [`Backend`]，在当前网络命名空间通过 iproute2 查询和修改路由。
 //! [`recovery::prepare`] 在写入前核对整批变更；同键已被外部路由占用时拒绝整批。
 //! [`recovery::rollback`] 按日志逐项核对内核条目和 [`Installed`] 记录的接口身份，
-//! 保留外部改写的条目并记录冲突，继续恢复其余可安全处理的条目。
+//! 保留外部改写的条目并记录冲突，继续恢复其余可安全处理的条目。单机服务与 HA 节点共享
+//! 这份逐键日志；HA 协调器提供仲裁版本、每次写入的许可和本机持久化回调。
 
 use crate::transaction::Config;
 use serde::{Deserialize, Serialize};

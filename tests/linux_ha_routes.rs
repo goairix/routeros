@@ -41,3 +41,9 @@ fn partial_apply_and_external_conflict() {
 fn confirmed_reply_lost_before_restart() {
     run("confirmed_reply_lost_before_restart")
 }
+
+#[test]
+#[ignore = "requires isolated Linux networking, iproute2 and nftables"]
+fn offline_conflict_and_unconfirmed_restart() {
+    run("offline_conflict_and_unconfirmed_restart")
+}

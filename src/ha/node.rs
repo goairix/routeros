@@ -249,6 +249,17 @@ impl<P: Peers> Node<P> {
         }
         Ok(())
     }
+    /// 最终回读发现漂移时立即关门，并留下未完整应用的证据给后续恢复。
+    fn verify_active(&mut self, id: ImageRef, gate: &dyn Gate) -> Result<()> {
+        if let Err(error) = self.readback(id) {
+            self.open = None;
+            gate.close()?;
+            self.last_error = Some(error.to_string());
+            self.save(|s| s.applying = Some(id))?;
+            return Err(error);
+        }
+        Ok(())
+    }
     /// 根据本任期的决定写入。在管理进程离线到期路径中，独占接线证明替代在线仲裁采样。
     fn apply(&mut self, id: ImageRef, d: &Decision, gate: &dyn Gate, offline: bool) -> Result<()> {
         let image = ConfigImage::decode(lock(&self.replica)?.image(id)?)?;
@@ -268,8 +279,21 @@ impl<P: Peers> Node<P> {
         }
         if let Some(mut records) = self.log.routes.clone() {
             let early = self.bounds.map(|b| b.early);
+            // 上一版在仲裁已确认、本机尚未转正时，先接受它的写入回执再应用新候选。
+            let previous = if pending
+                && records
+                    .journal
+                    .as_ref()
+                    .is_some_and(|j| j.version == d.confirmed.version)
+            {
+                Some(ConfigImage::decode(
+                    lock(&self.replica)?.image(d.confirmed)?,
+                )?)
+            } else {
+                None
+            };
             let io = &mut self.io;
-            let permit = || {
+            let mut permit = || {
                 if offline {
                     return if gate.connected()? {
                         Ok(())
@@ -285,7 +309,11 @@ impl<P: Peers> Node<P> {
                 } else {
                     actual.confirmed
                 };
-                if actual.role != d.role || target != id || active != pending {
+                if actual.role != d.role
+                    || actual.confirmed != d.confirmed
+                    || target != id
+                    || active != pending
+                {
                     return Err(err("HA target or role changed before kernel write"));
                 }
                 if pending
@@ -300,28 +328,39 @@ impl<P: Peers> Node<P> {
                 }
                 Ok(())
             };
+            let mut save = |r: &Records| {
+                Self::persist(&self.replica, &mut self.log, &mut self.fault, |s| {
+                    s.routes = Some(r.clone())
+                })
+            };
+            if let Some(base) = previous {
+                routes::converge(
+                    &mut records,
+                    d.confirmed.version,
+                    &base.managed,
+                    false,
+                    &mut save,
+                    &mut permit,
+                )?;
+            }
             routes::converge(
                 &mut records,
                 id.version,
                 &image.managed,
                 pending,
-                |r| {
-                    Self::persist(&self.replica, &mut self.log, &mut self.fault, |s| {
-                        s.routes = Some(r.clone())
-                    })
-                },
+                save,
                 permit,
             )?;
         } else if !image.managed.is_empty() {
             return Err(err("missing local route ownership journal"));
         }
+        // 全量回读失败时保留 applying，不能把部分结果写入历史成功记录。
+        self.readback(id)?;
         self.save(|s| {
             s.history.insert(id.version, id.digest);
             s.applied = Some(id);
             s.applying = None
-        })?;
-        self.readback(id)?;
-        Ok(())
+        })
     }
     fn reconcile(&mut self, d: &Decision) -> Result<()> {
         self.owner(d)?;
@@ -407,16 +446,13 @@ impl<P: Peers> Node<P> {
         let gate = self.io.gate(d.role.term)?;
         if self.open == Some((d.role.term, d.confirmed, None))
             && self.log.applied == Some(d.confirmed)
+            && self.readback(d.confirmed).is_ok()
         {
             return Ok(());
         }
         self.open = None;
         gate.close()?;
-        if Instant::now() >= b.late
-            && gate.connected()?
-            && self.log.intent.is_none()
-            && self.log.applying.is_none()
-        {
+        if Instant::now() >= b.late && gate.connected()? && self.log.intent.is_none() {
             self.apply(d.confirmed, &d, &*gate, true)?;
             gate.release(d.role.term, None)?;
             self.open = Some((d.role.term, d.confirmed, None));
@@ -424,21 +460,22 @@ impl<P: Peers> Node<P> {
         Ok(())
     }
     fn tick(&mut self) -> Result<()> {
-        let outcome = self.recover();
+        self.recover(true)
+    }
+    /// 只有运行中的定时器可用本进程连续观察到的期限执行离线补偿。显式恢复须有当前决定。
+    fn recover(&mut self, allow_offline: bool) -> Result<()> {
+        let outcome = match &self.fault {
+            Some(e) => Err(err(e)),
+            None => match self.sample() {
+                Ok(d) => self.recover_decision(d),
+                Err(e) if allow_offline => self.offline().and(Err(e)),
+                Err(e) => Err(e),
+            },
+        };
         self.last_error = outcome.as_ref().err().map(ToString::to_string);
         outcome
     }
-    fn recover(&mut self) -> Result<()> {
-        if let Some(e) = &self.fault {
-            return Err(err(e));
-        }
-        let d = match self.sample() {
-            Ok(d) => d,
-            Err(e) => {
-                self.offline()?;
-                return Err(e);
-            }
-        };
+    fn recover_decision(&mut self, d: Decision) -> Result<()> {
         if d.role.owner.as_ref() != Some(&self.name) {
             self.open = None;
             // 已有候选仍待仲裁时，旧主不抢先撤下它。隔离端口和内核许可独立生效。
@@ -551,14 +588,25 @@ impl<P: Peers> Node<P> {
     fn view(&self) -> Value {
         let d = self.current.as_ref();
         let pending = d.and_then(Self::pending);
-        json!({"mode":"ha","role":d.map(|d|&d.role),"verified":self.verified,
+        let issues = match (self.log.applying, &self.log.routes) {
+            (Some(id), Some(r)) => {
+                let target =
+                    lock(&self.replica).and_then(|replica| ConfigImage::decode(replica.image(id)?));
+                match target {
+                    Ok(image) => routes::issues(r, &image.managed),
+                    Err(e) => vec![json!({"reason":e.to_string()})],
+                }
+            }
+            _ => Vec::new(),
+        };
+        json!({"mode":"ha","node":self.name,"role":d.map(|d|&d.role),"verified":self.verified,
             "confirmed_version":d.map(|d|d.confirmed.version),"current_version":self.log.applied.filter(|_|self.log.applying.is_none()).map(|i|i.version),
             "application":if self.log.applying.is_some(){"partial"}else if self.log.applied.is_some(){"complete"}else{"unknown"},
             "pending_id":pending.map(|r|r.ticket.candidate.version),"deadline_ms":pending.map(|r|r.ticket.deadline_ms),
             "decision":d.map(|d|d.record.as_ref().map_or(Phase::Confirmed,|r|r.phase)),"applying":self.log.applying.map(|i|i.version),
             "gate":if self.open.is_some_and(|(_,_,e)|e.is_none_or(|e|Instant::now()<e)){"open"}else{"closed"},
             "route_phase":self.log.routes.as_ref().and_then(|r|r.journal.as_ref()).map(|j|j.phase),
-            "route_conflicts":self.log.routes.iter().flat_map(|r|r.journal.iter()).flat_map(|j|j.changes.iter().filter_map(|c|c.conflict.as_ref())).collect::<Vec<_>>(),
+            "route_conflicts":issues,
             "conflicts":self.fault.as_ref().or(self.last_error.as_ref()).into_iter().collect::<Vec<_>>(),"unresolved_request":self.log.intent.as_ref().map(|op|&op.id)})
     }
     fn request_view(&self, id: &str, record: Option<&Record>, outcome: &str) -> Value {
@@ -610,8 +658,8 @@ impl<P: Peers> Node<P> {
         {
             return Err(unknown("role, decision or applied version changed"));
         }
-        self.readback(t.candidate).map_err(unknown)?;
         let gate = self.io.gate(role.term).map_err(unknown)?;
+        self.verify_active(t.candidate, &*gate).map_err(unknown)?;
         let deadline = d
             .remaining_ms
             .map(|ms| Bounds::sample(sent, Instant::now(), ms))
@@ -713,8 +761,10 @@ impl<P: Peers> Node<P> {
                 // 持久 Register 意图的恢复只会取消，永远不能把迟到回执送去激活。
                 let _ = self.resolve(&d);
                 return Err(Error::other(format!(
-                    "staging failed; request sealed: {:?}",
-                    other.err()
+                    "staging failed; request sealed: {}",
+                    other
+                        .err()
+                        .map_or_else(|| "invalid receipt".into(), |e| e.to_string())
                 )));
             }
         };
@@ -776,11 +826,10 @@ impl<P: Peers> Node<P> {
             version,
             id: id.into(),
         };
-        self.intent(id, cmd.clone())?;
-        self.check(&d.role, r.ticket.candidate, true)?;
         {
             let gate = self.io.gate(d.role.term)?;
-            self.readback(r.ticket.candidate)?;
+            self.check(&d.role, r.ticket.candidate, true)?;
+            self.verify_active(r.ticket.candidate, &*gate)?;
             if !gate.connected()?
                 || !gate.active(Some(version))?
                 || self.bounds.is_none_or(|b| Instant::now() >= b.early)
@@ -789,6 +838,8 @@ impl<P: Peers> Node<P> {
                     "cannot verify active configuration before confirmation",
                 ));
             }
+            // 门禁锁覆盖最后的核验、意图落盘和发送。仲裁器还会核对请求到达时的原期限。
+            self.intent(id, cmd.clone())?;
             self.io.decide(cmd).map_err(unknown)?;
         }
         self.tick().map_err(unknown)?;

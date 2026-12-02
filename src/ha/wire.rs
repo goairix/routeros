@@ -3,7 +3,7 @@ use super::{
     authority::{Receipt, Ticket},
     digest,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     io::{Error, ErrorKind, Read, Result, Write},
     os::unix::net::UnixStream,
@@ -124,7 +124,15 @@ impl Endpoint {
         let end = Instant::now() + IO_TIMEOUT;
         self.check(s.local_addr()?, expected)?;
         let (ticket, base, candidate) = read_stage(s, &self.peer, expected, end)?;
-        let receipt = persist(&ticket, &base, &candidate)?;
+        let receipt = match persist(&ticket, &base, &candidate) {
+            Ok(receipt) => receipt,
+            Err(e) => {
+                // 已核验的请求可收到备机拒绝原因；成功回执沿用原有帧格式。
+                let reason: String = e.to_string().chars().take(2048).collect();
+                write_header(s, &serde_json::json!({"error":reason}), end)?;
+                return Err(e);
+            }
+        };
         if receipt.ticket != ticket || receipt.node != self.node {
             return Err(Error::other("invalid local stage receipt"));
         }
@@ -138,7 +146,18 @@ fn send_stage(s: &mut UnixStream, t: &Ticket, base: &[u8], candidate: &[u8]) -> 
     write_header(s, t, end)?;
     write_blob(s, base, IMAGE_LIMIT, end)?;
     write_blob(s, candidate, IMAGE_LIMIT, end)?;
-    let receipt: Receipt = header(s, end)?;
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StageReply {
+        Receipt(Receipt),
+        Rejected { error: String },
+    }
+    let receipt = match header(s, end)? {
+        StageReply::Receipt(r) => r,
+        StageReply::Rejected { error } => {
+            return Err(Error::other(format!("standby {}: {error}", t.standby)));
+        }
+    };
     if receipt.node != t.standby || receipt.ticket != *t {
         return Err(Error::other("invalid replication receipt"));
     }

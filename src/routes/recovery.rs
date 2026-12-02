@@ -382,6 +382,10 @@ mod tests {
             .is_err()
         );
         assert_eq!(disk.changes[0].step, Step::Adding);
+        // 同一个内核值只有持久回执能证实：已记账的 Applied 可只读续跑，Adding 不能认领。
+        let no_write = |_: &Journal| -> Result<()> { panic!("unexpected route mutation") };
+        apply(&b, &mut j, no_write, || false).unwrap().unwrap();
+        assert!(apply(&b, &mut disk, no_write, || false).unwrap().is_err());
         assert!(!rollback(&b, &mut disk, |_| Ok(())).unwrap());
         assert_eq!(b.0.borrow().len(), 1);
         b.0.borrow_mut().clear();

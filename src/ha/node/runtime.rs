@@ -46,17 +46,21 @@ impl Peers for Local {
         }
     }
     fn standby_gate(&self) -> Result<Box<dyn Gate>> {
-        #[cfg(target_os = "linux")]
-        {
-            Ok(Box::new(crate::ha::gate::ForwardGate::local(
-                &self.namespace,
-                true,
-            )?))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Err(err("HA forwarding requires Linux"))
-        }
+        local_gate(&self.namespace)
+    }
+}
+/// 固定到本机路由空间的门禁锁也用于备机追平和回执前的整批预检。
+fn local_gate(namespace: &str) -> Result<Box<dyn Gate>> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Box::new(crate::ha::gate::ForwardGate::local(
+            namespace, true,
+        )?))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = namespace;
+        Err(err("HA forwarding requires Linux"))
     }
 }
 #[cfg(target_os = "linux")]
@@ -89,7 +93,7 @@ fn registered(arb: &Path) -> Result<Ticket> {
         .ok_or_else(|| err("no current replication registration"))
 }
 /// 绑定接收端后再启动监听；一次最多读一对正文，读帧不占用本机状态锁。
-fn listen_peer(endpoint: Endpoint, arb: PathBuf, replica: Shared) -> Result<()> {
+fn listen_peer(endpoint: Endpoint, arb: PathBuf, namespace: String, replica: Shared) -> Result<()> {
     let path = endpoint.path();
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_socket() => fs::remove_file(path)?,
@@ -109,6 +113,11 @@ fn listen_peer(endpoint: Endpoint, arb: PathBuf, replica: Shared) -> Result<()> 
                     endpoint.receive(&mut stream, &t, |ticket, base, candidate| {
                         let baseline = ConfigImage::decode(base)?;
                         let candidate_image = ConfigImage::decode(candidate)?;
+                        let gate = local_gate(&namespace)?;
+                        if registered(&arb)? != *ticket {
+                            return Err(err("replication registration changed"));
+                        }
+                        gate.close()?;
                         let mut local = lock(&replica)?;
                         let journal = local.store().read_ha::<Journal>(HaSnapshot::Node)?;
                         if journal.applied != Some(ticket.base) || journal.applying.is_some() {
@@ -154,6 +163,8 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
     crate::ha::gate::ForwardGate::enter_router(&setup.namespace)?;
     // 节点线程及复制接收线程共享这个命名空间的唯一路由写锁。
     let _writer = linux::writer_lock()?;
+    // 重启时先撤下原许可，即使本机的路由证据随后无法打开也须保持关闭。
+    local_gate(&setup.namespace)?.close()?;
     let replica = Arc::new(Mutex::new(setup.replica));
     let io = Local {
         arbiter: setup.arbiter.clone(),
@@ -180,13 +191,13 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
             s.route_state_ready = true
         })?;
     }
-    // 在首次读取仲裁之前撤下旧进程留下的许可；没有初始化门禁的备机由外侧端口隔离。
-    #[cfg(target_os = "linux")]
-    if let Ok(g) = crate::ha::gate::ForwardGate::acquire(&node.io.namespace) {
-        g.close()?
-    }
     let _ = node.tick();
-    listen_peer(setup.local, setup.arbiter, replica.clone())?;
+    listen_peer(
+        setup.local,
+        setup.arbiter,
+        node.io.namespace.clone(),
+        replica.clone(),
+    )?;
     let cli = ArbiterSocket::bind(dir, lock(&replica)?.store())?;
     let mut next = Instant::now();
     loop {
@@ -212,8 +223,13 @@ pub(crate) fn serve(dir: &Path) -> Result<()> {
                         .ok_or_else(|| err("missing route journal"))?,
                 )?)),
                 Request::Reconcile => {
-                    node.sample()?;
-                    node.tick()?;
+                    if let Err(e) = node.recover(false) {
+                        let status = node.view();
+                        return Err(Error::other(format!(
+                            "node {}: {e}; route conflicts: {}",
+                            node.name, status["route_conflicts"]
+                        )));
+                    }
                     node.status(None)
                 }
                 _ => Err(err(

@@ -4,7 +4,7 @@ use crate::routes::{
     linux::{self, Linux},
     recovery::{self, Phase, Records, Step},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     cell::RefCell,
     io::{Error, Result},
@@ -133,6 +133,52 @@ pub(super) fn converge(
     }
     Ok(())
 }
+/// 部分应用时列出未完成的键。回滚保留当时的观察值，其他阶段只读取本机现场。
+pub(super) fn issues(r: &Records, want: &[Route]) -> Vec<Value> {
+    if let Err(e) = context(r) {
+        return vec![json!({"reason":e.to_string()})];
+    }
+    let mut issues = Vec::new();
+    let mut report = |route: &Route, reason: String| {
+        issues.push(json!({"table":254,"destination":route.destination,"metric":route.metric,"reason":reason}));
+    };
+    let changes = r.journal.as_ref().map_or(&[][..], |j| j.changes.as_slice());
+    for i in &r.owned {
+        if !changes.iter().any(|c| c.route().key() == i.route.key())
+            && let Err(e) = recovery::check(&Linux, &i.route, Some(i))
+        {
+            report(&i.route, e.to_string());
+        }
+    }
+    if r.journal.is_none() {
+        for route in want {
+            if !r.owned.iter().any(|i| i.route.key() == route.key())
+                && let Err(e) =
+                    recovery::check(&Linux, route, None).and_then(|_| Linux.identify(route))
+            {
+                report(route, e.to_string());
+            }
+        }
+    }
+    for c in changes {
+        if c.conflict.is_some() {
+            continue;
+        }
+        let error = match c.step {
+            Step::Applied => recovery::check(&Linux, c.route(), c.after.as_ref()).err(),
+            Step::Restored => recovery::check(&Linux, c.route(), c.before.as_ref()).err(),
+            other => Some(Error::other(format!(
+                "route operation incomplete: {other:?}"
+            ))),
+        };
+        if let Some(e) = error {
+            report(c.route(), e.to_string());
+        }
+    }
+    issues.extend(changes.iter().filter_map(|c| c.conflict.clone()));
+    issues
+}
+
 /// 只标记已取得写入回执的条目。没有回执的中间步骤保留为未证实归属。
 pub(super) fn inventory(r: &Records) -> Result<Vec<Value>> {
     context(r)?;

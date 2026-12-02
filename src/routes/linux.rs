@@ -77,6 +77,7 @@ pub fn matches(row: &Value, r: &Route) -> bool {
         && (row.get("type").is_none() || row["type"] == "unicast" || num(&row["type"]) == Some(1))
         && row["dev"].as_str() == Some(&r.dev)
         && row["gateway"].as_str() == r.via.map(|v| v.to_string()).as_deref()
+        // linkdown 由内核根据端口载波设置，隔离备机时会变化；其他标志可能改变路径语义。
         && row.get("flags").is_none_or(|v| {
             v.as_array()
                 .is_some_and(|flags| flags.iter().all(|f| f == "linkdown"))

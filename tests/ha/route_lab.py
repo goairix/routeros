@@ -110,7 +110,8 @@ def dual_stack_preflight_and_inheritance(lab):
     assert idx("a") != idx("b")
     # 即使所有属性与请求一致，备机的人工条目也不能被认领。
     lab.change("b", "add", V6)
-    lab.commit(BOTH, "foreign", ok=False)
+    refusal = lab.commit(BOTH, "foreign", ok=False)
+    assert V6["destination"] in refusal and "B" in refusal, refusal
     assert not lab.rows("a", V4) and not lab.rows("a", V6)
     assert lab.rows("b", V6)
     lab.change("b", "del", V6)
@@ -131,6 +132,23 @@ def dual_stack_preflight_and_inheritance(lab):
     lab.confirm(v)
     assert [r["metric"] for r in lab.rows("a", V4)] == [99]
     assert not lab.rows("b", V4) and not lab.rows("a", V6)
+
+    # B 在原期限内以本机接口接管待确认的双栈路径，旧主离线不妨碍确认。
+    pending = lab.commit(BOTH, "takeover")
+    deadline = lab.status_of("a")["deadline_ms"]
+    lab.stop(lab.nodes["a"])
+    lab.promote("B", 2)
+    wait(lambda: lab.status_of("b")["current_version"] == pending)
+    assert lab.status_of("b")["deadline_ms"] == deadline
+    for host, r in [("198.51.100.7", V4), ("2001:db8:9::7", V6)]:
+        assert r["via"] in lab.ip("b", "route", "get", host).stdout
+    lab.call("b", "confirm", str(pending))
+    lab.cli("ha", "rejoin", "--node", "A")
+    lab.start_node("a")
+    wait(
+        lambda: lab.status_of("a")["confirmed_version"] == pending
+        and lab.status_of("a")["route_phase"] is None
+    )
 
 
 class Monitor:
@@ -185,10 +203,42 @@ def partial_apply_and_external_conflict(lab):
     assert st["route_conflicts"][0]["destination"] == V4["destination"], st
     assert not lab.rows("a", V6) and lab.rows("a", V4)[0]["gateway"] == "10.31.2.99"
     lab.commit({"routes": []}, "blocked", ok=False)
-    assert lab.call("a", "route", "reconcile", check=False).returncode
+    refused = lab.call("a", "route", "reconcile", check=False)
+    assert refused.returncode and V4["destination"] in refused.stderr, refused.stderr
     lab.change("a", "del", dict(V4, via="10.31.2.99"))
     lab.call("a", "route", "reconcile")
     lab.confirm(lab.commit(BOTH, "recovered"))
+
+
+def offline_conflict_and_unconfirmed_restart(lab):
+    # 进程仍活着时，有原期限及独占证据。外部改写只阻塞自己的键。
+    lab.commit(BOTH, "offline-drift", 5)
+    foreign = dict(V4, via="10.31.2.99")
+    lab.change("a", "replace", foreign)
+    wait(lambda: lab.status_of("a")["application"] == "partial")
+    assert lab.status_of("a")["route_conflicts"][0]["destination"] == V4["destination"]
+    lab.stop(lab.server)
+    wait(lambda: not lab.rows("a", V6))
+    assert lab.rows("a", V4)[0]["gateway"] == foreign["via"]
+    assert lab.status_of("a")["gate"] == "closed"
+    assert lab.call("a", "route", "reconcile", check=False).returncode
+    lab.change("a", "del", foreign)
+    wait(lambda: lab.status_of("a")["gate"] == "open")
+    lab.start()
+
+    # 同样没有确认，但重启丢失了时间证据，必须等仲裁恢复后才可回滚。
+    lab.commit(BOTH, "unconfirmed-restart", 4)
+    deadline = lab.status_of("a")["deadline_ms"] / 1000
+    lab.stop(lab.nodes["a"])
+    lab.stop(lab.server)
+    time.sleep(max(0, deadline - time.time()) + 0.05)
+    lab.start_node("a")
+    assert not lab.status_of("a")["verified"]
+    assert lab.call("a", "route", "reconcile", check=False).returncode
+    assert lab.rows("a", V4) and lab.rows("a", V6)
+    lab.start()
+    lab.call("a", "route", "reconcile")
+    assert not lab.rows("a", V4) and not lab.rows("a", V6)
 
 
 def seed_owned(lab):
@@ -361,6 +411,7 @@ if __name__ == "__main__":
         with contextlib.ExitStack() as stack:
             {
                 "dual_stack_preflight_and_inheritance": dual_stack_preflight_and_inheritance,
+                "offline_conflict_and_unconfirmed_restart": offline_conflict_and_unconfirmed_restart,
                 "partial_apply_and_external_conflict": partial_apply_and_external_conflict,
                 "confirmed_reply_lost_before_restart": confirmed_reply_lost_before_restart,
             }[CASE](Routers(stack))
