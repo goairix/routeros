@@ -102,8 +102,9 @@ const OPERATIONS: &[&str] = &[
     "confirm ID",
     "exit",
 ];
+const SET_ROUTE: &str = "set routing static PREFIX metric N [via ADDRESS] dev INTERFACE";
 const CONFIGURATION: &[&str] = &[
-    "set routing static PREFIX metric N [via ADDRESS] dev INTERFACE",
+    SET_ROUTE,
     "delete routing static PREFIX metric N",
     "compare",
     "commit --confirm-within 30s",
@@ -163,9 +164,22 @@ fn command(
         } else {
             OPERATIONS
         };
-        let prefix = prefix.join(" ");
-        for syntax in commands.iter().filter(|s| s.starts_with(&prefix)) {
-            writeln!(out, "{syntax}")?;
+        // 命令路径匹配后允许已填写的参数，例如输入目的前缀后仍可查看 metric 和出口语法。
+        let mut found = false;
+        for syntax in commands {
+            let mut path = syntax
+                .split_whitespace()
+                .take_while(|s| !s.starts_with(char::is_uppercase));
+            if prefix
+                .iter()
+                .all(|word| path.next().is_none_or(|part| part == *word))
+            {
+                writeln!(out, "{syntax}")?;
+                found = true;
+            }
+        }
+        if !found {
+            return Err(Error::other("未知命令路径，输入 ? 列出当前模式的命令"));
         }
         return Ok(false);
     }
@@ -204,7 +218,7 @@ fn command(
                     let (via, dev) = match path {
                         ["dev", dev] => (None, *dev),
                         ["via", ip, "dev", dev] => (Some(ip.parse().map_err(Error::other)?), *dev),
-                        _ => return Err(Error::other(CONFIGURATION[0])),
+                        _ => return Err(Error::other(SET_ROUTE)),
                     };
                     let mut r = Route {
                         destination: destination.to_string(),

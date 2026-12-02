@@ -339,6 +339,9 @@ fn shell_edits_private_normalized_routes_and_stops_on_script_errors() {
         2
     );
     assert!(diff.contains("没有未提交的变更"));
+    let help = shell("configure\nset routing static 2001:db8::/64 ?\n");
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("metric N"));
     let bad = shell(
         "configure\nset routing static 192.0.2.1/24 metric 1 dev wan0\ncommit --confirm-within 10s\n",
     );
