@@ -3,6 +3,7 @@ import contextlib
 import json
 from pathlib import Path
 import sys
+from updates import events
 import tempfile
 import time
 
@@ -75,6 +76,94 @@ def learned(r, prefix, peer):
 def exercise(root, stack, product):
     c, a, b = setup(root, stack)
     prefixes = ["198.51.100.0/24", "2001:db8:81::/48"]
+    business = ("198.51.100.8", "2001:db8:81::8")
+    services = ("203.0.113.8", "2001:db8:90::8")
+    defaults = ("0.0.0.0/0", "::/0")
+    allowed = ("203.0.113.0/24", "2001:db8:90::/48")
+    denied = ("198.18.0.0/15", "2001:db8:91::/48")
+    longer = ("203.0.113.0/25", "2001:db8:90::/49")
+    if product:
+        customer = Router(root, "endpoint", stack)
+        c.ip("link", "del", "lan0")
+        c.ip("link", "add", "lan0", "type", "veth", "peer", "name", "client0")
+        c.ip("link", "set", "client0", "netns", customer.ns)
+        for dev, r in [("lan0", c), ("client0", customer)]:
+            r.ip("link", "set", dev, "up")
+        for n, (gw, host, mask) in enumerate(
+            [("192.0.2.1", "192.0.2.2", 24), ("fd81:ca::1", "fd81:ca::2", 64)]
+        ):
+            flags = ["nodad"] if n else []
+            c.ip("addr", "add", f"{gw}/{mask}", "dev", "lan0", *flags)
+            customer.ip("addr", "add", f"{host}/{mask}", "dev", "client0", *flags)
+            customer.ip(
+                "addr",
+                "add",
+                business[n] + ("/128" if n else "/32"),
+                "dev",
+                "lo",
+                *flags,
+            )
+            customer.ip("route", "add", "default", "via", gw)
+            a.ip(
+                "addr",
+                "add",
+                services[n] + ("/128" if n else "/32"),
+                "dev",
+                "lo",
+                *flags,
+            )
+            for p in (defaults[n], allowed[n], denied[n], longer[n]):
+                a.ip("route", "add", "blackhole", p)
+                bgp(
+                    a,
+                    "router bgp 65021",
+                    f"address-family {'ipv6' if n else 'ipv4'} unicast",
+                    f"network {p}",
+                )
+        for r in (a, b):
+            bgp(r, f"dump bgp updates {r.frr/'received.mrt'}")
+        run(
+            "ip",
+            "netns",
+            "exec",
+            c.ns,
+            "sh",
+            "-ec",
+            "mount -t proc proc /proc; echo 1 > /proc/sys/net/ipv4/ip_forward; echo 1 > /proc/sys/net/ipv6/conf/all/forwarding",
+        )
+
+        def probe(n, check=True):
+            for r, src, dst in [
+                (customer, business[n], services[n]),
+                (a, services[n], business[n]),
+            ]:
+                reply = run(
+                    "ip",
+                    "netns",
+                    "exec",
+                    r.ns,
+                    "ping",
+                    "-c",
+                    "1",
+                    "-W",
+                    "2",
+                    "-I",
+                    src,
+                    dst,
+                    check=False,
+                )
+                if reply.returncode and not check:
+                    return False
+                if reply.returncode:
+                    for router in (c, a):
+                        print(
+                            router.ns,
+                            router.ip("-6" if n else "-4", "route", "show").stdout,
+                            flush=True,
+                        )
+                    raise AssertionError(reply.stdout)
+            return True
+
     for prefix, via in zip(prefixes, ("192.0.2.2", "fd81:ca::2")):
         c.ip("route", "add", prefix, "via", via, "dev", "lan0", "proto", "static")
     # 运营商 B 始终提供相同前缀，检验企业路径消失后不会转告给 A。
@@ -96,6 +185,8 @@ def exercise(root, stack, product):
             )
     # 此阶段仅验证生成的 FRR 策略；真实产品 CLI 提交在事务用例单独验证。
     if product:
+        for n, neighbor in enumerate(case["neighbors"][:2]):
+            neighbor["import"] = [defaults[n], allowed[n]]
         c.serve()
         config = {"protocols": {"format": 1, "nodes": {"local": {"bgp": case}}}}
         version = json.loads(c.commit(config, 30).stdout)["pending_id"]
@@ -108,6 +199,31 @@ def exercise(root, stack, product):
         wait(lambda: learned(a, p, peer), 40)
     for p, peer in zip(prefixes, hosts(2, 2)):
         wait(lambda: learned(c, p, peer), 40)
+    if product:
+        for n, peer in enumerate(hosts(1, 2)):
+            wait(
+                lambda: learned(c, defaults[n], peer) and learned(c, allowed[n], peer),
+                30,
+            )
+            assert not learned(c, denied[n], peer) and not learned(c, longer[n], peer)
+            vr = json.loads(
+                c.cli("protocols", "show", "bgp", "neighbor", peer, services[n]).stdout
+            )
+            assert vr["kernel"][0]["dev"] == "wan1"
+            probe(n)
+        # 只撤销 IPv6 出站清单，IPv4 原有路径在整个确认窗口内仍可双向使用。
+        c.cli(
+            "shell",
+            input=f"configure\ndelete protocols bgp neighbor {hosts(1,2)[1]} export {prefixes[1]}\ncommit --confirm-within 9s\n",
+        )
+        wait(lambda: not learned(a, prefixes[1], hosts(1, 1)[1]), 8)
+        while not learned(a, prefixes[1], hosts(1, 1)[1]):
+            probe(0)
+            if json.loads(c.cli("status").stdout)["pending_id"] is None:
+                break
+            time.sleep(0.15)
+        wait(lambda: learned(a, prefixes[1], hosts(1, 1)[1]), 15)
+        wait(lambda: probe(1, False), 15)
     for p in prefixes:
         c.ip("route", "del", p, "dev", "lan0")
     for p, peer in zip(prefixes, hosts(1, 1)):
@@ -128,6 +244,37 @@ def exercise(root, stack, product):
     time.sleep(3)
     for p, peer in zip(prefixes, hosts(1, 1)):
         assert not learned(a, p, peer), ("exported carrier-facing static", p)
+
+    if product:
+        for n, p in enumerate(prefixes):
+            assert learned(c, p, hosts(2, 2)[n])
+            c.ip(
+                "route",
+                "replace",
+                p,
+                "via",
+                ("192.0.2.2", "fd81:ca::2")[n],
+                "dev",
+                "lan0",
+                "proto",
+                "static",
+            )
+            wait(lambda: learned(a, p, hosts(1, 1)[n]), 30)
+            wait(lambda: probe(n, False), 15)
+        for i, r in enumerate((a, b), 1):
+            bgp(r, "no dump bgp updates")
+            received = events(r.frr / "received.mrt")
+            for n, peer in enumerate(hosts(i, 1)):
+                trace = [
+                    (direction, p) for _, src, direction, p in received if src == peer
+                ]
+                if i == 1:
+                    p = prefixes[n]
+                    assert set(trace) == {("announce", p), ("withdraw", p)}, trace
+                    assert trace[0] == trace[-1] == ("announce", p), trace
+                else:
+                    assert not trace, trace
+            print("carrier", i, "UPDATE history", received, flush=True)
 
 
 def policy(root, stack):
@@ -171,7 +318,10 @@ def transaction(root, stack):
     assert view["version"] == version and view["publish_permitted"]
     assert "192.0.2.0/24" in view["advertised"]["advertisedRoutes"]
     assert view["kernel"][0]["dev"] == "wan1"
-    c.cli("shell", input="configure\ndelete protocols bgp neighbor 10.81.1.2 export 192.0.2.0/24\ncompare\ncommit --confirm-within 10s\n")
+    c.cli(
+        "shell",
+        input="configure\ndelete protocols bgp neighbor 10.81.1.2 export 192.0.2.0/24\ncompare\ncommit --confirm-within 10s\n",
+    )
     wait(lambda: not learned(a, "192.0.2.0/24", "10.81.1.1"), 8)
     wait(lambda: learned(a, "192.0.2.0/24", "10.81.1.1"), 20)
     bgp(c, "router bgp 65010", "bgp router-id 192.0.2.99")
