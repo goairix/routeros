@@ -36,41 +36,54 @@
 
 ### 1. 规范化协议意图并保护旧入口
 
-- [ ] 新建 `src/protocols/mod.rs`、`src/protocols/ospf/mod.rs` 并在 `src/lib.rs` 导出。实现节点和协议维度的合并及校验；保留缺省、显式空实例和完整实例的区别。两协议可在本机复用非零 router ID，同一协议域的已知集群节点不能配置重复 ID。
-- [ ] 在 `src/service.rs` 和 `src/ha/node/runtime.rs` 检查文件提交、条件提交和对端暂存。执行器接通前拒绝新的协议变更。接口名使用现有校验，再约束到 FRR 命令的单个接口参数，拒绝空白、控制字符和换行。
-- [ ] `cargo test --locked ospf_model` 覆盖缺省继承、显式清空、重复设备、错误区域、相同协议重复 ID、不同协议同 ID、只编辑其他字段时保留历史 JSON。提交范围为模型及提交入口保护。
+- [x] 新建 `src/protocols/mod.rs`、`src/protocols/ospf/mod.rs` 并在 `src/lib.rs` 导出。实现节点和协议维度的合并及校验；保留缺省、显式空实例和完整实例的区别。两协议可在本机复用非零 router ID，同一协议域的已知集群节点不能配置重复 ID。
+- [x] 在 `src/service.rs` 和 `src/ha/node/runtime.rs` 检查文件提交、条件提交和对端暂存。执行器接通前拒绝新的协议变更。接口名使用现有校验，再约束到 FRR 命令的单个接口参数，拒绝空白、控制字符和换行。
+- [x] `cargo test --locked ospf_model` 覆盖缺省继承、显式清空、重复设备、错误区域、相同协议重复 ID、不同协议同 ID、只编辑其他字段时保留历史 JSON。提交范围为模型及提交入口保护。
 
 ### 2. 读取绑定的 FRR 实例并生成受管差异
 
-- [ ] 新建 `src/protocols/ospf/frr.rs`。建立只读入口 `read_running`，将两个协议的配置分别归一化。用 FRR 8.4.4 的真实输出固定解析样本。接口、ID 和角色来自结构化参数；直接启动本机管理程序，设置退出状态、超时和输出大小检查。
-- [ ] 生成逐对象、有顺序的配置操作。首次遇到同名既存实例视为外部对象。修改前比较受管记录和当前配置；可能连带删除未知接口配置时返回冲突。确认部署绑定错误时不会回落到系统默认 FRR 实例。
-- [ ] `cargo test --locked ospf_frr` 验证实例隔离、规范化往返、不可达、截断、外部配置、邻居为空和单协议工作。两个守护进程的配置与运行状态分别报告。提交范围为适配器与样本。
+- [x] 新建 `src/protocols/ospf/frr.rs`。建立只读入口 `read_running`，将两个协议的配置分别归一化。用 FRR 8.4.4 的真实输出固定解析样本。接口、ID 和角色来自结构化参数；直接启动本机管理程序，设置退出状态、超时和输出大小检查。
+- [x] 生成逐对象、有顺序的配置操作。首次遇到同名既存实例视为外部对象。修改前比较受管记录和当前配置；可能连带删除未知接口配置时返回冲突。确认部署绑定错误时不会回落到系统默认 FRR 实例。
+- [x] `cargo test --locked ospf_frr` 验证实例隔离、规范化往返、不可达、截断、外部配置、邻居为空和单协议工作。两个守护进程的配置与运行状态分别报告。提交范围为适配器与样本。
 
 ### 3. 记录和恢复协议操作
 
-- [ ] 新建 `src/protocols/ospf/recovery.rs`。日志保存版本、节点、实例绑定、协议、对象键、修改前和期望状态、执行阶段及回读结果。每步先落盘、再复核现场、发送命令并回读。OSPFv2 已完成而 OSPFv3 执行中断时，按依赖反序补偿。
-- [ ] `cargo test --locked ospf_recovery` 模拟发送前后断点、同协议多条命令中途失败、第二次恢复及外部改写。验证已恢复项不会重复写，未能证明归属的对象显式报告；磁盘保存失败后停止新的现场写入。提交范围为持久日志与恢复规则。
+- [x] 新建 `src/protocols/ospf/recovery.rs`。日志保存版本、节点、实例绑定、协议、对象键、修改前和期望状态、执行阶段及回读结果。每步先落盘、再复核现场、发送命令并回读。OSPFv2 已完成而 OSPFv3 执行中断时，按依赖反序补偿。
+- [x] `cargo test --locked ospf_recovery` 模拟发送前后断点、同协议多条命令中途失败、第二次恢复及外部改写。验证已恢复项不会重复写，未能证明归属的对象显式报告；磁盘保存失败后停止新的现场写入。提交范围为持久日志与恢复规则。
 
 ### 4. 接入单机配置、确认和超时回滚
 
-- [ ] 修改 `src/transaction.rs`、`src/service.rs`，复用 `Store` 的原子保存和 `Manager` 的写入顺序。旧快照缺少协议日志时按原格式加载。联合预检候选地址与协议依赖，实际启用 OSPFv3 邻接前回读可用的链路本地地址。新增地址先于依赖它的协议，撤下地址前先解除协议依赖。
-- [ ] 确认前再次读回受管配置。CLI 退出、Rust 服务或 FRR 重启时，沿用原版本和期限。独立检查 FRR 重启后的配置，有持久所有权证据且无冲突时重放期望状态。正常邻居尚未建立时仍可确认有效配置。
-- [ ] `cargo test --locked ospf_transaction` 覆盖混合候选、在线超时、部分失败、截止时重启、FRR 单独重启和无 FRR 的旧部署。按日志分别核对配置结果与执行错误。此项通过后，单机文件提交成为首个可用入口。
+- [x] 修改 `src/transaction.rs`、`src/service.rs`，复用 `Store` 的原子保存和 `Manager` 的写入顺序。旧快照缺少协议日志时按原格式加载。联合预检候选地址与协议依赖，实际启用 OSPFv3 邻接前回读可用的链路本地地址。新增地址先于依赖它的协议，撤下地址前先解除协议依赖。
+- [x] 确认前再次读回受管配置。CLI 退出、Rust 服务或 FRR 重启时，沿用原版本和期限。独立检查 FRR 重启后的配置，有持久所有权证据且无冲突时重放期望状态。正常邻居尚未建立时仍可确认有效配置。
+- [x] `cargo test --locked ospf_transaction` 覆盖混合候选、在线超时、部分失败、截止时重启、FRR 单独重启和无 FRR 的旧部署。按日志分别核对配置结果与执行错误。此项通过后，单机文件提交成为首个可用入口。
 
 ### 5. 接入交互草稿与状态查询
 
-- [ ] 修改 `src/service/edit.rs`、`src/service.rs`、`src/main.rs`、`src/cli/mod.rs` 与 `src/cli/completion.rs`。扩展 `RouteDraft` 的可选协议编辑负载，沿用 `EditBase`。执行规格中的 set/delete/compare，补齐帮助和补全，协议草稿不能意外重写地址、静态路由或未编辑协议。
-- [ ] 增加按协议查询的 CLI，分别显示应用版本、邻居与接口、协议前缀；通过业务目的查 Linux 实际选路。无邻居时展示已知的接口或邻接状态，后端错误单独报告。
-- [ ] `cargo test --locked --test config_cli ospf` 覆盖文件与 shell 等价、并发旧草稿、只清空一种协议、未知字段和批处理退出码。更新 `docs/cli-style-evaluation.md` 的可运行示例并提交。
+- [x] 修改 `src/service/edit.rs`、`src/service.rs`、`src/main.rs`、`src/cli/mod.rs` 与 `src/cli/completion.rs`。扩展 `RouteDraft` 的可选协议编辑负载，沿用 `EditBase`。执行规格中的 set/delete/compare，补齐帮助和补全，协议草稿不能意外重写地址、静态路由或未编辑协议。
+- [x] 增加按协议查询的 CLI，分别显示应用版本、邻居与接口、协议前缀；通过业务目的查 Linux 实际选路。无邻居时展示已知的接口或邻接状态，后端错误单独报告。
+- [x] `cargo test --locked --test config_cli ospf` 覆盖文件与 shell 等价、并发旧草稿、只清空一种协议、未知字段和批处理退出码。更新 `docs/cli-style-evaluation.md` 的可运行示例并提交。
 
 ### 6. 完成真实 FRR 的单机双栈验收
 
-- [ ] 新建 `tests/linux_ospf.rs` 和 `tests/ospf/lab.py`。两套路由服务各有独立状态目录、网络命名空间、FRR 管理 socket 和进程。两侧业务端只配置本侧网关，目标网段没有替代路径。记录 FRR 版本、初始路由和现场配置，退出时回收夹具。
-- [ ] 通过实际 CLI 提交。检查两侧双栈邻接均为 Full、被动接口没有邻居、协议表及内核均有对端前缀、四个业务方向可达。仅撤回 IPv6 通告时验证 IPv4 继续转发。另测超时撤路、守护进程中断、外部配置保留及无关静态路由仍可用。
-- [ ] 在具备网络权限和 FRR 的隔离 Linux 环境运行 `cargo test --locked --test linux_ospf -- --ignored --test-threads=1`。依赖缺失时显式报告未执行，保留逐项观测结果。此项通过即交付单机双栈 OSPF。
+- [x] 新建 `tests/linux_ospf.rs` 和 `tests/ospf/lab.py`。两套路由服务各有独立状态目录、网络命名空间、FRR 管理 socket 和进程。两侧业务端只配置本侧网关，目标网段没有替代路径。记录 FRR 版本、初始路由和现场配置，退出时回收夹具。
+- [x] 通过实际 CLI 提交。检查两侧双栈邻接均为 Full、被动接口没有邻居、协议表及内核均有对端前缀、四个业务方向可达。仅撤回 IPv6 通告时验证 IPv4 继续转发。另测超时撤路、守护进程中断、外部配置保留及无关静态路由仍可用。
+- [x] 在具备网络权限和 FRR 的隔离 Linux 环境运行 `cargo test --locked --test linux_ospf -- --ignored --test-threads=1`。依赖缺失时显式报告未执行，保留逐项观测结果。此项通过即交付单机双栈 OSPF。
 
 ### 7. 接入 HA 节点事务并核验换任
 
-- [ ] 修改 `src/ha/mod.rs`、`src/ha/replica.rs`、`src/ha/node.rs` 和 `src/ha/node/runtime.rs`。复用任务 1–4 的模型、适配器及日志。A、B 分别对自身实例预检，复制持久配置意图后由仲裁决定生效。协议进程不可用时阻止新变更，保留已确认版本和可核对的现场。
-- [ ] 在 `tests/ha_cluster.rs`、`tests/ha/cluster_lab.py` 增加真实 FRR 场景。用可建立邻接的控制链路独立验证备机学习路由，业务端固定下一跳验证备机仍不能转发。换任后核对原确认期限、旧主隔离、双栈选路和业务可达。备机故障、旧会话提交和未确认版本到期各有独立断言。
-- [ ] 运行 `cargo test --locked --test ha_cluster ospf -- --ignored --test-threads=1`，复跑单机 Linux OSPF、已有双机地址与路由回归。以 `cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings` 和 `cargo test --locked` 收尾。架构代码树和验收记录仅标记实际跑通的能力。
+- [x] 修改 `src/ha/mod.rs`、`src/ha/replica.rs`、`src/ha/node.rs` 和 `src/ha/node/runtime.rs`。复用任务 1–4 的模型、适配器及日志。A、B 分别对自身实例预检，复制持久配置意图后由仲裁决定生效。协议进程不可用时阻止新变更，保留已确认版本和可核对的现场。
+- [x] 在 `tests/ha_cluster.rs`、`tests/ha/cluster_lab.py` 增加真实 FRR 场景。用可建立邻接的控制链路独立验证备机学习路由，业务端固定下一跳验证备机仍不能转发。换任后核对原确认期限、旧主隔离、双栈选路和业务可达。备机故障、旧会话提交和未确认版本到期各有独立断言。
+- [x] 运行 `cargo test --locked --test ha_cluster ospf -- --ignored --test-threads=1`，复跑单机 Linux OSPF、已有双机地址与路由回归。以 `cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings` 和 `cargo test --locked` 收尾。架构代码树和验收记录仅标记实际跑通的能力。
+
+## 实施与验收记录
+
+本轮在独立 Linux 网络命名空间内使用 FRRouting 8.4.4。两台受测路由器分别运行 Rust 服务、zebra、ospfd 和 ospf6d。初始路由、FRR 版本由夹具读取并输出。业务端只配置本侧网关。双机实验另使用独立仲裁器和一个通告业务前缀的 FRR 对端。
+
+| 验收入口 | 实测结果 |
+| --- | --- |
+| `linux_ospf::ospf_forwarding` | 两侧 IPv4 和 IPv6 邻接达到 Full，协议表与内核均有对端业务前缀，双向探针成功。临时撤回 IPv6 被动接口后，对端撤路，IPv4 业务继续，超时恢复 IPv6 业务。独立静态黑洞路由保持。 |
+| `linux_ospf::ospf_transaction` | CLI 文件和交互式提交驱动真实 FRR。Rust 服务在确认期内重启后按原期限回滚。单独重启 ospfd 后恢复已确认实例。外部修改的 router ID 得以保留，配置提交与显式核对均报告冲突。 |
+| `linux_ospf::ospf_partial_failure` | 提交同时包含新增地址和 OSPF。观察到 IPv4 写入回执后分别终止 ospf6d 或管理服务。恢复后核对两个协议、候选地址和待确认版本。误绑其他命名空间的 FRR 被拒绝，另一实例的运行配置保持原值。 |
+| `ha_cluster::ospf_takeover_and_rollback` | 备机协议进程离线时拒绝整次提交。双机确认后两端均学到业务前缀，业务端固定下一跳能区分主机放行与备机阻断。换任保留原截止时间，旧主隔离，旧任期草稿被拒绝。新主按期恢复 IPv6 配置并重新转发双栈业务。 |
+
+本轮复跑原有双机协调器 25 项、双机路由 5 项、静态路由与接口 17 项、转发门禁 3 项，以及默认 Cargo 测试、格式和 Clippy。1 秒接管、PVE 和实体设备万兆指标留待对应环境测量。单机配置了 `local` 实例的部署，迁移到双机前需要先撤销并确认，再用两个节点的 ID 分别配置协议。

@@ -90,3 +90,7 @@ commit --confirm-within 30s
 部署为管理服务设置 `ROUTEROS_FRR_DIR`，指向该节点已启动的 FRR 守护进程的绝对 socket 目录。单机用 `set protocols ospf router-id 192.0.2.1` 设置 IPv4 实例，用 `set protocols ospf area 0.0.0.0 interface transit0` 启用中转接口；在业务接口的命令末尾加 `passive` 只通告前缀。IPv6 对应的树名为 `ospfv3`。用 `delete protocols ospfv3` 从草稿移除该实例。修改后用 `compare` 核对差异，再执行 `commit --confirm-within 30s` 并按返回的版本号确认。
 
 操作态 `show protocols ospf 198.51.100.7` 或批处理 `protocols show ospf 198.51.100.7` 查看该地址族的实例、邻居、接口、协议路由及给定目的的内核选路。省略目的地址时只查协议状态。
+
+双机模式在当前主机的配置草稿中指定真实节点 ID。例如，`set nodes A protocols ospf router-id 192.0.2.1` 和 `set nodes B protocols ospf router-id 192.0.2.2` 分别配置两端。接口路径同样加上 `nodes A` 或 `nodes B`。登录对应节点执行 `show protocols ospfv3` 查看该节点的运行状态。每台管理服务的 `ROUTEROS_FRR_DIR` 应指向同一网络命名空间内该节点自己的 socket 目录。
+
+从已有单机安装引导双机时，若单机已管理 OSPF，先撤下并确认 `local` 的协议实例，再引导集群并按节点 ID 配置。撤下实例会中断相应邻接，需安排维护窗口。

@@ -2,7 +2,7 @@
 
 **评审建议**　保留一个 Rust Cargo 包和一个 `routeros` 二进制。每台路由器运行一个负责配置的管理进程，Linux 内核转发数据包。新增业务按职责分模块。双机模式增加对端管理进程和独立仲裁器。这个边界沿用已实现的单机事务，也允许更换动态协议引擎。
 
-代码现状包含双机配置复制实施计划的七项交付。Rust 已实现单机配置、VyOS 风格的双栈静态路由与接口地址交互终端，以及双机配置复制的仲裁、暂存、传输和引导。Linux 三进程实验通过真实 CLI、双栈探针和内核路由事件验证提交、回滚与显式换任。动态协议和网关组件已有 PVE 实验记录。[交互 CLI 风格评估](cli-style-evaluation.md) · [HA 实施计划](superpowers/plans/2026-12-01-ha-config-replication-implementation.md) · [PVE 实测](validation/2026-12-01-pve-ha.md)
+代码现状包含双机配置复制实施计划的七项交付。Rust 已实现单机配置、VyOS 风格的双栈静态路由与接口地址交互终端，以及双机配置复制的仲裁、暂存、传输和引导。Linux 三进程实验通过真实 CLI、双栈探针和内核路由事件验证提交、回滚与显式换任。Rust 已在隔离 Linux 环境接入 FRR 8.4.4，验证了单机与双机的双栈 OSPF、业务转发和超时回滚。网关组件另有 PVE 实验记录。[交互 CLI 风格评估](cli-style-evaluation.md) · [HA 实施计划](superpowers/plans/2026-12-01-ha-config-replication-implementation.md) · [PVE 实测](validation/2026-12-01-pve-ha.md)
 
 ## 代码目录树
 
@@ -17,6 +17,7 @@ routeros/
 │   ├── main.rs                      # 命令行入口，分派客户端命令和 serve
 │   ├── service.rs                   # Unix socket 服务、请求处理和配置写入调度
 │   ├── service/edit.rs              # 草稿基线校验与配置合并
+│   ├── service/protocols.rs         # 单机协议预检、提交、恢复与状态查询
 │   ├── transaction.rs               # 配置版本、限时确认和超时回滚
 │   ├── store.rs                     # 状态目录锁、快照读写和原子替换
 │   ├── iproute2.rs                  # 在节点网络命名空间执行有时限的 ip 命令
@@ -38,20 +39,30 @@ routeros/
 │   │   └── node/
 │   │       ├── runtime.rs           # 绑定节点命名空间、门禁和复制通道
 │   │       ├── routes.rs            # 双端预检、本机逐键应用、回读与恢复
+│   │       ├── protocols.rs         # 按本机任期推进 FRR 写入、回读与回滚
 │   │       └── tests.rs             # 协调器故障与重试测试
 │   ├── cli/
 │   │   ├── mod.rs                   # VyOS 风格交互、会话私有草稿与差异展示
+│   │   ├── ospf.rs                  # 按节点编辑协议实例并生成草稿差异
 │   │   └── completion.rs            # 当前模式的命令语法、Tab 候选与上下文帮助
 │   ├── interfaces/
 │   │   ├── mod.rs                   # 按节点查询 Linux 接口和地址实况
 │   │   ├── address.rs               # 主机 CIDR、节点与 VIP 归属、候选预检
 │   │   └── recovery.rs              # 本机地址回执、DAD、依赖检查与逐项补偿
-│   ├── protocols/                   # [建议] OSPF、BGP 配置与邻居查询
+│   ├── protocols/
+│   │   ├── mod.rs                   # 动态协议入口
+│   │   └── ospf/
+│   │       ├── mod.rs               # 按节点及地址族校验、合并协议配置
+│   │       ├── frr.rs               # 绑定本机 FRR、读回运行配置、逐项写入
+│   │       └── recovery.rs          # 持久游标、失败补偿、守护进程重启恢复
 │   ├── wan/                         # [建议] 双栈线路探测和按连接选路
 │   ├── firewall/                    # [建议] IPv4、IPv6 访问控制
 │   └── nat/                         # [建议] IPv4 地址转换
 ├── tests/
 │   ├── config_cli.rs                # 单机 CLI 与配置事务集成测试
+│   ├── linux_ospf.rs                # 真实 FRR 单机事务、协议故障与双向双栈转发
+│   ├── ospf/lab.py                  # 独立实例、业务端和故障注入
+│   ├── ha/ospf_lab.py               # 备机学习、独立转发门禁和换任后协议回滚
 │   ├── linux_static_routes.rs       # Linux 命名空间内的双栈地址及路由事务测试
 │   ├── pve/ha/                      # 已有 PVE 实验脚本与转发控制回归
 │   ├── ha_bootstrap.rs              # 集群引导与中断恢复
@@ -81,7 +92,7 @@ flowchart TB
     disk["A 的快照、配置版本、内核操作日志"]
     peer["节点 B · routeros serve 和 B 的本机日志"]
     auth["独立仲裁器 · 任期、版本决定、原截止时间"]
-    proto["动态协议引擎 · 首选评估 FRRouting"]
+    proto["FRRouting · ospfd、ospf6d、zebra"]
     kernel["Linux · 路由表、策略规则、Netfilter、conntrack"]
     lan["LAN 业务包"]
     wan["WAN 业务包"]
@@ -109,7 +120,7 @@ flowchart TB
 | 静态路由 `src/routes/{mod,linux,recovery}.rs` | 已实现双栈单下一跳静态路由。模型按目的前缀和 metric 等字段校验，Linux 适配器读取各表、写入主表，恢复模块逐项核对和回滚。人工、内核、DHCP、RA 和动态协议安装的路由保留原管理权。[模型](../src/routes/mod.rs) · [Linux 适配](../src/routes/linux.rs) · [恢复](../src/routes/recovery.rs) |
 | 双机 `src/ha/` | **部分实现**。仲裁器串行记录任期与配置决定，节点持久暂存并通过本机 Unix socket 复制正文。CLI 支持无主引导和仲裁状态查询。在专属 Linux 命名空间可显式换任和重接备机，旧主由外侧端口隔离。内核负责执行候选许可的到期时间。节点协调器接入双栈静态路由提交、确认和回滚。主备分别预检同名出口，在各自的内核中建立和回读受管条目。换任沿用原确认期限，冲突时保留外部条目并逐键报告。接口和故障时序见[配置复制规格](superpowers/specs/2026-12-01-ha-config-replication-design.md)。 |
 | 接口 `src/interfaces/` | 已实现节点静态地址与共享 VIP。提交、版本确认和超时回滚与路由共用一次事务。节点回执记录本机接口身份，复制正文仅携带地址意图。重接前，仲裁器核对备机实况及其恢复日志。逻辑出口管理留待后续。[地址规格](superpowers/specs/2026-12-02-interface-addresses-design.md) · [地址恢复实现](../src/interfaces/recovery.rs) |
-| 动态路由 `src/protocols/` | **建议**。协议模块配置 OSPFv2、OSPFv3、双栈 eBGP，并读取邻居和前缀状态。首轮建议以 FRR 验证双栈 OSPF，选型依据见下节。采用 FRR 时由 zebra 安装动态路由，静态路由模块按自身所有权处理冲突。[FRR Zebra 文档](https://docs.frrouting.org/en/stable-10.4/zebra.html) |
+| 动态路由 `src/protocols/` | 已实现默认表、骨干区域的 OSPFv2 和 OSPFv3。Rust 保存配置版本和本机写入回执，FRR 建立邻接并由 zebra 安装动态路由。两端可独立学习路由，节点协调器控制业务转发。带前缀策略的双栈 eBGP 排在下一阶段。[协议设计](superpowers/specs/2026-12-02-dual-stack-ospf-design.md) |
 | 多线路 `src/wan/` | **建议**。以“线路 × IPv4/IPv6”为单位探测多个目标，按健康结果执行主备或按连接分担。前台配置定义策略，后台探测更新运行状态，执行器调整新连接可用出口。已有连接保留原出口和映射。物理线路已断时，其上已有连接可能中断。 |
 | 网关策略 `src/firewall/`、`src/nat/` | **建议**。分别编译双栈访问控制和 IPv4 NAT，在 Linux 的受管规则对象上执行并回读。与多 WAN 约定连接标记与出口归属。VIP 接管和会话同步可复用实验中的 Keepalived、conntrackd，产品级授权、同步降级告警和回切由 HA 管理。 |
 
@@ -119,7 +130,7 @@ Rust 管理进程承接配置与状态事件，数据包走内核。万兆指标
 
 ## 动态路由引擎选型建议
 
-首批建议接入 FRRouting（FRR），用 OSPFv2 学习 IPv4 网段、OSPFv3 学习 IPv6 网段。项目已有 FRR 8.4.4 的 PVE 对照记录，两台实验路由器分别建立了两种 OSPF 邻接和双栈 eBGP 会话。Rust 服务到协议引擎的配置提交、失败恢复和状态回读仍需实现并验证。[PVE 邻居与转发表实测](superpowers/plans/2026-12-01-stateful-ha-pve-validation.md)
+首批已接入 FRRouting（FRR），用 OSPFv2 学习 IPv4 网段、OSPFv3 学习 IPv6 网段。项目已有 FRR 8.4.4 的 PVE 对照记录，两台实验路由器分别建立了两种 OSPF 邻接和双栈 eBGP 会话。本地 Linux 实验进一步通过 Rust CLI 验证了 OSPF 配置提交、失败恢复、状态回读和实际业务转发。[PVE 邻居与转发表实测](superpowers/plans/2026-12-01-stateful-ha-pve-validation.md)
 
 | 路线 | 首批开发工作与选择依据 |
 | --- | --- |
@@ -127,7 +138,7 @@ Rust 管理进程承接配置与状态事件，数据包走内核。万兆指标
 | 接入现有 Rust 协议栈 Holo | Holo 提供 OSPF 实现、YANG 模型及 gRPC、gNMI 管理接口。采用它需要对接两边的配置事务，并重新验证协议互通、路由撤回和进程恢复。当前项目缺少相同拓扑下的 Holo 实测。[Holo 项目说明](https://github.com/holo-routing/holo) |
 | 从零实现协议 | 团队同时承担邻居状态机、链路状态数据库、最短路径计算，以及与其他厂商设备互通的长期维护。首批工作将从配置接入扩展到协议实现，商用验收范围最大。 |
 
-建议首个本地验收使用两台逻辑路由器、一个骨干区域（area 0）和一对双栈邻居。管理员通过现有 CLI 限时提交，须能查到两种邻接均为 Full、Linux 已安装对端通告的两个业务前缀，并从业务端实际转发。超时回滚后须恢复上一个协议配置，核对本次引入的动态路由已撤回，原有静态路由仍可用。双栈 eBGP 的默认路由及指定前缀策略作为下一批交付。首批功能验收记录收敛过程，1 秒接管留待后续专项验证。
+首个本地验收使用两台逻辑路由器、一个骨干区域（area 0）和一对双栈邻居。管理员通过现有 CLI 限时提交，须能查到两种邻接均为 Full、Linux 已安装对端通告的两个业务前缀，并从业务端实际转发。超时回滚后须恢复上一个协议配置，核对本次引入的动态路由已撤回，原有静态路由仍可用。双栈 eBGP 的默认路由及指定前缀策略作为下一批交付。首批功能验收记录收敛过程，1 秒接管留待后续专项验证。
 
 ## 同一次静态路由变更怎么走
 
