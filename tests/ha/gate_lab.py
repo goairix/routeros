@@ -465,7 +465,7 @@ def node_cli_timed_configuration(lab):
     config.write_text('{"site":"office","value":184467440737095516188}')
     args = ["commit", "--file", str(config), "--confirm-within"]
     a = start("a")
-    start("b")
+    b = start("b")
     lab.promote("A", 1)
     wait(lambda: json.loads(cli("a", "status").stdout)["gate"] == "open")
     first = cli("a", *args, "2s")
@@ -496,7 +496,15 @@ def node_cli_timed_configuration(lab):
         == 2
     )
     lab.stop(lab.server)
+    lab.stop(b)
+    start("b")
+    status = json.loads(cli("b", "status").stdout)
+    assert status["verified"] is False and status["gate"] == "closed"
+    assert status["current_version"] == 2
+    lab.probes(False)
     lab.start()
+    wait(lambda: json.loads(cli("b", "status").stdout)["gate"] == "open")
+    lab.probes(True)
     assert (
         json.loads(cli("b", "status", "--request-id", "confirm2").stdout)["request"][
             "record"

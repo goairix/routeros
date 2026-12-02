@@ -89,8 +89,8 @@ enum Reply {
 }
 
 /// 在同一个截止时间内读完一帧，慢客户端分段发送也不会延长等待。
-fn read_frame(reader: &mut BufReader<&UnixStream>) -> Result<Vec<u8>> {
-    let end = Instant::now() + IO_TIMEOUT;
+fn read_frame(reader: &mut BufReader<&UnixStream>, budget: Duration) -> Result<Vec<u8>> {
+    let end = Instant::now() + budget;
     let mut frame = Vec::new();
 
     loop {
@@ -147,16 +147,31 @@ pub fn call(dir: &Path, req: Request) -> Result<Value> {
 }
 pub(crate) fn call_socket(path: &Path, req: Request) -> Result<Value> {
     let mut stream = UnixStream::connect(path)?;
-    send_frame(&mut stream, &req)?;
-    read_response(&stream)
+    let mutation = matches!(req, Request::HaCommit { .. } | Request::HaConfirm { .. });
+    send_frame(&mut stream, &req).map_err(|e| response_error(e, mutation))?;
+    read_response(&stream, mutation)
 }
 
 /// 保留同一次 read 中的后续帧；缺失结束帧必须向 CLI 报错。
-fn read_response(stream: &UnixStream) -> Result<Value> {
+fn response_error(e: Error, mutation: bool) -> Error {
+    if mutation {
+        Error::other(format!("结果待核实: {e}"))
+    } else {
+        e
+    }
+}
+fn read_response(stream: &UnixStream, mutation: bool) -> Result<Value> {
     let mut reader = BufReader::new(stream);
     let mut parts = String::new();
     loop {
-        match serde_json::from_slice(&read_frame(&mut reader)?)? {
+        // CLI 的确认/提交要等待多个有界节点 RPC；对端错误仍原样返回。
+        let wait = if mutation {
+            Duration::from_secs(30)
+        } else {
+            IO_TIMEOUT
+        };
+        let frame = read_frame(&mut reader, wait).map_err(|e| response_error(e, mutation))?;
+        match serde_json::from_slice(&frame).map_err(|e| response_error(e.into(), mutation))? {
             Reply::Ok(v) if parts.is_empty() => return Ok(v),
             Reply::Err(msg) => return Err(Error::other(msg)),
             Reply::Part(chunk) => parts.push_str(&chunk),
@@ -205,7 +220,8 @@ fn accept_clients(listener: UnixListener, jobs: Sender<Job>, node: Option<String
         thread::Builder::new().spawn(move || {
             let _slot = slot;
             let reply = (|| -> Result<Reply> {
-                let req = serde_json::from_slice(&read_frame(&mut BufReader::new(&stream))?)?;
+                let req =
+                    serde_json::from_slice(&read_frame(&mut BufReader::new(&stream), IO_TIMEOUT)?)?;
                 let req = match (node, req) {
                     (Some(node), Request::Decide(c)) => Request::FromNode(node, c),
                     (Some(_), _) => return Err(Error::other("node arbitration endpoint required")),
@@ -776,15 +792,15 @@ mod tests {
         let (mut w, r) = UnixStream::pair().unwrap();
         w.write_all(b"{\"Part\":\"[1,\"}\n{\"Part\":\"2]\"}\n\"End\"\n")
             .unwrap();
-        assert_eq!(read_response(&r).unwrap(), json!([1, 2]));
+        assert_eq!(read_response(&r, false).unwrap(), json!([1, 2]));
         w.write_all(b"{\"Part\":\"[]\"}\n").unwrap();
         drop(w);
-        assert!(read_response(&r).is_err());
+        assert!(read_response(&r, false).is_err());
         let (mut w, r) = UnixStream::pair().unwrap();
         let big = json!("网".repeat(FRAME_LIMIT / 2));
         let reply = Reply::Ok(big.clone());
         let writer = thread::spawn(move || send_response(&mut w, reply));
-        assert_eq!(read_response(&r).unwrap(), big);
+        assert_eq!(read_response(&r, false).unwrap(), big);
         writer.join().unwrap().unwrap();
     }
 

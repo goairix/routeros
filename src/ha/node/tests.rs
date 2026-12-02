@@ -47,6 +47,9 @@ struct Fake {
     authority: Authority,
     standby: Replica,
     fail_apply: Rc<Cell<bool>>,
+    drop_confirm: bool,
+    handover_after_confirm: bool,
+    expire_after_activate: bool,
     fail_stage: bool,
     lose: Option<&'static str>,
     offline: bool,
@@ -64,6 +67,9 @@ impl Peers for Fake {
             Command::ConfirmAs { .. } => "confirm",
             _ => "other",
         };
+        if tag == "confirm" && std::mem::take(&mut self.drop_confirm) {
+            return Err(err("confirmation not delivered"));
+        }
         let d = self.authority.decide(
             c,
             ClockSample {
@@ -73,6 +79,15 @@ impl Peers for Fake {
                 continuity: None,
             },
         )?;
+        if tag == "confirm" && self.handover_after_confirm {
+            self.decide(Command::Handover {
+                previous: d.role.clone(),
+                next: "B".into(),
+            })?;
+        }
+        if tag == "activate" && self.expire_after_activate {
+            self.clock += 21_000;
+        }
         if self.lose == Some(tag) {
             self.lose = None;
             return Err(err("reply lost after durable decision"));
@@ -99,6 +114,12 @@ impl Peers for Fake {
 }
 struct TestGate(Rc<Cell<Option<u64>>>, Rc<Cell<bool>>);
 impl Gate for TestGate {
+    fn connected(&self) -> Result<bool> {
+        Ok(true)
+    }
+    fn active(&self, v: Option<u64>) -> Result<bool> {
+        Ok(self.0.get() == Some(v.unwrap_or(0)))
+    }
     fn close(&self) -> Result<()> {
         self.0.set(None);
         Ok(())
@@ -160,6 +181,9 @@ impl Lab {
             authority,
             standby: make("B", "A"),
             fail_apply: Rc::new(Cell::new(false)),
+            drop_confirm: false,
+            handover_after_confirm: false,
+            expire_after_activate: false,
             fail_stage: false,
             lose: None,
             offline: false,
@@ -257,4 +281,75 @@ fn registration_without_activation_intent_is_sealed_after_restart() {
         Phase::Cancelled
     );
     assert!(lab.commit("abandoned", 20).is_err());
+}
+
+#[test]
+fn historical_query_keeps_local_evidence_after_rollback_and_new_apply() {
+    let mut lab = Lab::new();
+    lab.commit("first", 20).unwrap();
+    lab.node.io.clock += 21_000;
+    lab.node.tick().unwrap();
+    lab.commit("second", 20).unwrap();
+    let before = lab.node.io.gate.get();
+    let h = lab.node.status(Some("first")).unwrap();
+    assert_eq!(h["request"]["record"]["phase"], "expired");
+    assert_eq!(h["request"]["applied_here"], 1);
+    assert_eq!(h["current_version"], 2);
+    assert_eq!(before, lab.node.io.gate.get());
+}
+#[test]
+fn late_confirmation_reply_cannot_report_the_old_owner_as_active() {
+    let mut lab = Lab::new();
+    lab.commit("pending", 20).unwrap();
+    lab.node.io.handover_after_confirm = true;
+    assert!(lab.node.confirm("ack", 1).is_err());
+    assert_eq!(
+        lab.node.probe("ack").unwrap().record.unwrap().phase,
+        Phase::Confirmed
+    );
+    assert_eq!(lab.node.view()["gate"], "closed");
+}
+#[test]
+fn delayed_activation_reply_does_not_apply_an_expired_image() {
+    let mut lab = Lab::new();
+    lab.node.io.expire_after_activate = true;
+    assert!(lab.commit("late", 20).is_err());
+    assert_eq!(
+        lab.node.probe("late").unwrap().record.unwrap().phase,
+        Phase::Expired
+    );
+    assert_eq!(lab.node.view()["current_version"], 0);
+    assert_eq!(lab.node.io.gate.get(), Some(0));
+}
+
+#[test]
+fn lost_confirmation_before_delivery_keeps_the_original_target() {
+    let mut lab = Lab::new();
+    lab.commit("first", 20).unwrap();
+    lab.node.io.drop_confirm = true;
+    assert!(lab.node.confirm("ack", 1).is_err());
+    lab.node.io.clock += 21_000;
+    lab.node.tick().unwrap();
+    let status = lab.node.status(Some("ack")).unwrap();
+    assert_eq!(status["request"]["outcome"], "rejected");
+    lab.commit("second", 20).unwrap();
+    assert!(lab.node.confirm("ack", 2).is_err());
+    assert_eq!(lab.node.view()["pending_id"], 2);
+}
+
+#[test]
+fn earliest_boundary_closes_gate_without_early_rollback() {
+    let mut lab = Lab::new();
+    lab.commit("waiting", 20).unwrap();
+    lab.node.bounds = Some(Bounds {
+        early: Instant::now(),
+        late: Instant::now() + Duration::from_millis(5),
+    });
+    assert!(lab.node.tick().is_err());
+    assert_eq!(lab.node.io.gate.get(), None);
+    assert_eq!(lab.node.log.applied.unwrap().version, 1);
+    assert_eq!(
+        lab.node.probe("waiting").unwrap().record.unwrap().phase,
+        Phase::Pending
+    );
 }

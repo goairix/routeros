@@ -48,6 +48,12 @@ impl Peers for Local {
 }
 #[cfg(target_os = "linux")]
 impl Gate for crate::ha::gate::ForwardGate {
+    fn connected(&self) -> Result<bool> {
+        self.connected()
+    }
+    fn active(&self, v: Option<u64>) -> Result<bool> {
+        self.active(v)
+    }
     fn close(&self) -> Result<()> {
         self.close()
     }
@@ -94,12 +100,13 @@ fn listen_peer(endpoint: Endpoint, arb: PathBuf, replica: Shared) -> Result<()> 
                         if let Some(old) = local.staged().filter(|old| *old != ticket).cloned() {
                             let d = decide(&arb, Command::Probe { id: old.request })?;
                             let r = d.record.ok_or_else(|| err("previous stage unresolved"))?;
-                            if local
-                                .store()
-                                .read_ha::<Journal>(HaSnapshot::Node)?
-                                .applying
-                                .is_some()
-                            {
+                            let journal = local.store().read_ha::<Journal>(HaSnapshot::Node)?;
+                            let discard = if r.phase == Phase::Confirmed {
+                                r.ticket.base
+                            } else {
+                                r.ticket.candidate
+                            };
+                            if journal.applying.is_some() || journal.applied == Some(discard) {
                                 return Err(err("local recovery incomplete"));
                             }
                             local.finish(&r)?;

@@ -23,12 +23,7 @@ fn run() -> Result<()> {
         [args @ .., flag, id] if flag == "--request-id" => {
             let id = id
                 .to_str()
-                .filter(|s| {
-                    !s.is_empty()
-                        && s.len() <= 128
-                        && s.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
-                })
+                .filter(|s| routeros::ha::node::valid_request_id(s))
                 .ok_or_else(|| Error::other("invalid request ID"))?;
             (args, Some(id.to_owned()))
         }

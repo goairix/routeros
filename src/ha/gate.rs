@@ -223,6 +223,49 @@ impl ForwardGate {
             Err(Error::other("standby gate still armed"))
         }
     }
+    /// 取得门禁写锁期间回读本节点所有业务 veth 的载波；旧主外侧被隔离后不能凭缓存独占恢复。
+    pub(super) fn connected(&self) -> Result<bool> {
+        let v = self.ns.json("ip", &["-d", "-j", "link", "show"])?;
+        let links = v
+            .as_array()
+            .ok_or_else(|| Error::other("invalid router link inventory"))?;
+        let mut ports = links
+            .iter()
+            .filter(|l| l["linkinfo"]["info_kind"] == "veth")
+            .peekable();
+        Ok(ports.peek().is_some()
+            && ports.all(|p| {
+                p["flags"]
+                    .as_array()
+                    .is_some_and(|f| f.iter().any(|x| x == "LOWER_UP"))
+            }))
+    }
+    /// 在本地执行结果对外发布前，核实规则和两族仍有效的许可元素。
+    pub(super) fn active(&self, version: Option<u64>) -> Result<bool> {
+        let rows = self.validate()?;
+        let rules = Self::rules_for(&rows, "transit");
+        if rules.len() != 1 {
+            return Ok(false);
+        }
+        let expr = &rules[0]["expr"];
+        let Some(v) = version else {
+            return Ok(*expr == serde_json::json!([{"accept":null}]));
+        };
+        let name = format!("v{v}");
+        let elements = rows
+            .iter()
+            .filter_map(|r| r.get("set"))
+            .find(|s| s["name"] == name)
+            .and_then(|s| s["elem"].as_array());
+        let expected = serde_json::json!([{"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":format!("@{name}")}},{"accept":null}]);
+        Ok(expr == &expected
+            && elements.is_some_and(|list| {
+                ["ipv4", "ipv6"].iter().all(|family| {
+                    list.iter()
+                        .any(|e| e["elem"]["val"] == *family && e["elem"]["expires"].is_u64())
+                })
+            }))
+    }
     /// 调用者须先验证本机已经完整应用仲裁确认的版本。
     pub fn confirmed(&self, term: u64) -> Result<()> {
         self.owner(term)?;

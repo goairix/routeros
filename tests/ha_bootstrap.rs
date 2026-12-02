@@ -253,3 +253,36 @@ fn stale_incomplete_manifest_cannot_recreate_authority_after_binding() {
     assert!(!l.init().status.success());
     assert!(!l.arb.join("ha-authority.json").exists());
 }
+
+#[test]
+fn legacy_node_journal_is_migrated_once_and_missing_intent_is_not_recreated() {
+    let lab = Lab::new();
+    success(lab.init());
+    let path = lab.a.join("ha-node.json");
+    fs::remove_file(&path).unwrap();
+    let start = || command(&lab.arb).args(["ha", "arbiter"]).output().unwrap();
+    assert!(!start().status.success());
+    assert!(!path.exists());
+
+    // 旧版引导的副本没有协调器启用标记，在已绑定目录中生成一次初始日志。
+    let replica = lab.a.join("ha-replica.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&replica).unwrap()).unwrap();
+    state["state"]
+        .as_object_mut()
+        .unwrap()
+        .remove("coordinated");
+    fs::write(replica, serde_json::to_vec(&state).unwrap()).unwrap();
+    let mut arb = command(&lab.arb).args(["ha", "arbiter"]).spawn().unwrap();
+    let end = Instant::now() + Duration::from_secs(3);
+    while !lab.arb.join("control.sock").exists() {
+        assert!(arb.try_wait().unwrap().is_none() && Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    arb.kill().unwrap();
+    arb.wait().unwrap();
+    let journal: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(journal["state"]["arbiter"], json!(lab.arb));
+    fs::remove_file(&path).unwrap();
+    assert!(!start().status.success());
+    assert!(!path.exists());
+}

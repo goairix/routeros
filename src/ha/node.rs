@@ -10,6 +10,7 @@ use crate::{store::HaSnapshot, transaction::Config};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     io::{Error, Result},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -21,6 +22,14 @@ pub(crate) use runtime::serve;
 #[cfg(test)]
 mod tests;
 
+/// 请求标识只用于幂等和查询，管理端、节点端采用同一长度和字符集。
+pub fn valid_request_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
 /// 环境只提供已经绑定的仲裁、备机端点和本地转发执行器。
 trait Peers {
     fn decide(&mut self, c: Command) -> Result<Decision>;
@@ -30,6 +39,9 @@ trait Peers {
 /// 一次应用期间独占门禁；准备许可与最终放行之间可以安全写入和回读。
 trait Gate {
     fn close(&self) -> Result<()>;
+    /// 读回独占接线与实际放行规则；节点端仍持有旧任期不代表外侧端口仍接通。
+    fn connected(&self) -> Result<bool>;
+    fn active(&self, version: Option<u64>) -> Result<bool>;
     fn prepare(&self, term: u64, version: u64, early: Instant) -> Result<()>;
     fn release(&self, term: u64, pending: Option<(u64, Instant)>) -> Result<()>;
 }
@@ -44,10 +56,19 @@ struct Intent {
 #[serde(deny_unknown_fields)]
 pub(super) struct Journal {
     arbiter: PathBuf,
+    #[serde(deserialize_with = "Option::deserialize")]
     intent: Option<Intent>,
     /// applying 先于本机变更持久化，applied 在正文核验后持久化并回读。
+    #[serde(deserialize_with = "Option::deserialize")]
     applying: Option<ImageRef>,
+    #[serde(deserialize_with = "Option::deserialize")]
     applied: Option<ImageRef>,
+    /// 保存本机确实完整应用过的版本摘要，用于后续变更后的历史查询。
+    #[serde(default)]
+    history: BTreeMap<u64, [u8; 32]>,
+    /// 即使确认从未到达仲裁器，本机也保留请求标识最初绑定的提交和版本。
+    #[serde(default)]
+    confirmations: BTreeMap<String, (String, u64)>,
 }
 impl Journal {
     pub(super) fn new(arbiter: &Path) -> Self {
@@ -56,6 +77,8 @@ impl Journal {
             intent: None,
             applying: None,
             applied: None,
+            history: BTreeMap::new(),
+            confirmations: BTreeMap::new(),
         }
     }
     pub(super) fn arbiter(&self) -> &Path {
@@ -138,10 +161,17 @@ impl<P: Peers> Node<P> {
     }
     fn intent(&mut self, id: &str, c: Command) -> Result<()> {
         self.save(|s| {
+            if let Command::ConfirmAs {
+                request, version, ..
+            } = &c
+            {
+                s.confirmations
+                    .insert(id.into(), (request.clone(), *version));
+            }
             s.intent = Some(Intent {
                 id: id.into(),
                 command: c,
-            })
+            });
         })
     }
     fn owner(&self, d: &Decision) -> Result<()> {
@@ -206,6 +236,7 @@ impl<P: Peers> Node<P> {
         self.save(|s| s.applying = Some(id))?;
         // 本阶段无内核路由变更，持久指针选择已按摘要回读的完整配置正文。
         self.save(|s| {
+            s.history.insert(id.version, id.digest);
             s.applied = Some(id);
             s.applying = None
         })?;
@@ -229,6 +260,7 @@ impl<P: Peers> Node<P> {
             && self.log.applied == Some(id)
             && self.log.applying.is_none()
             && early.is_none_or(|e| Instant::now() < e)
+            && gate.active(early.map(|_| id.version))?
         {
             return Ok(());
         }
@@ -246,6 +278,10 @@ impl<P: Peers> Node<P> {
             gate.prepare(d.role.term, id.version, end.unwrap())?;
         }
         gate.release(d.role.term, end.map(|e| (id.version, e)))?;
+        if !gate.active(end.map(|_| id.version))? {
+            gate.close()?;
+            return Err(err("forwarding gate readback differs"));
+        }
         self.open = Some((d.role.term, id, end));
         Ok(())
     }
@@ -269,10 +305,7 @@ impl<P: Peers> Node<P> {
                 } else {
                     t.candidate
                 };
-                if self.log.applying.is_none()
-                    && (self.log.applied != Some(discard)
-                        || d.role.owner.as_ref() != Some(&self.name))
-                {
+                if self.log.applying.is_none() && self.log.applied != Some(discard) {
                     lock(&self.replica)?.finish(&r)?;
                 }
             }
@@ -284,7 +317,7 @@ impl<P: Peers> Node<P> {
         let Some(d) = self.current.clone() else {
             return Ok(());
         };
-        let Some(r) = Self::pending(&d) else {
+        let Some(_) = Self::pending(&d) else {
             return Ok(());
         };
         self.owner(&d)?;
@@ -301,7 +334,7 @@ impl<P: Peers> Node<P> {
         self.open = None;
         gate.close()?;
         if Instant::now() >= b.late
-            && r.ticket.origin == d.role
+            && gate.connected()?
             && self.log.intent.is_none()
             && self.log.applying.is_none()
         {
@@ -329,8 +362,13 @@ impl<P: Peers> Node<P> {
         };
         if d.role.owner.as_ref() != Some(&self.name) {
             self.open = None;
+            if self.log.applied.is_some() && self.log.applying.is_none() {
+                self.save(|s| s.applied = None)?;
+            }
             return self.finish_stage();
         }
+        let applying_new_target =
+            self.log.applied != Some(Self::target(&d)) || self.log.applying.is_some();
         if matches!(
             self.log.intent.as_ref().map(|i| &i.command),
             Some(Command::Cancel { .. })
@@ -340,6 +378,8 @@ impl<P: Peers> Node<P> {
             self.reconcile(&current)?;
         } else if let Err(e) = self.reconcile(&d) {
             if let Some(r) = Self::pending(&d)
+                && applying_new_target
+                && self.bounds.is_some_and(|b| Instant::now() < b.early)
                 && self.verified
                 && self.fault.is_none()
                 && !matches!(
@@ -392,15 +432,17 @@ impl<P: Peers> Node<P> {
                     version: r.ticket.candidate.version,
                     expected: Phase::Registered,
                 })?;
-            } else if r.phase == Phase::Pending && matches!(op.command, Command::ConfirmAs { .. }) {
-                return Ok(());
-            } else if r.phase == Phase::Pending
-                && let Command::Cancel { .. } = op.command
-            {
-                self.io.decide(op.command)?;
+            } else if r.phase == Phase::Pending {
+                match &op.command {
+                    Command::ConfirmAs { caller, .. } if caller == &d.role => return Ok(()),
+                    Command::Cancel { caller, .. } if caller == &d.role => {
+                        self.io.decide(op.command)?;
+                    }
+                    _ => (),
+                }
             }
-        } else if matches!(op.command,Command::Register{ref caller,..} if caller==&d.role) {
-            return Err(err("registration still unknown"));
+        } else if !matches!(op.command,Command::Register{ref caller,..} if caller!=&d.role) {
+            return Err(unknown("missing arbitration evidence"));
         }
         self.save(|s| s.intent = None)
     }
@@ -408,31 +450,100 @@ impl<P: Peers> Node<P> {
         let d = self.current.as_ref();
         let pending = d.and_then(Self::pending);
         json!({"mode":"ha","role":d.map(|d|&d.role),"verified":self.verified,
-            "confirmed_version":d.map(|d|d.confirmed.version),"current_version":self.log.applied.map(|i|i.version),
+            "confirmed_version":d.map(|d|d.confirmed.version),"current_version":self.log.applied.filter(|_|self.log.applying.is_none()).map(|i|i.version),
+            "application":if self.log.applying.is_some(){"partial"}else if self.log.applied.is_some(){"complete"}else{"unknown"},
             "pending_id":pending.map(|r|r.ticket.candidate.version),"deadline_ms":pending.map(|r|r.ticket.deadline_ms),
-            "decision":d.and_then(|d|d.record.as_ref()).map(|r|r.phase),"applying":self.log.applying.map(|i|i.version),
+            "decision":d.map(|d|d.record.as_ref().map_or(Phase::Confirmed,|r|r.phase)),"applying":self.log.applying.map(|i|i.version),
             "gate":if self.open.is_some_and(|(_,_,e)|e.is_none_or(|e|Instant::now()<e)){"open"}else{"closed"},
             "conflicts":self.fault.as_ref().or(self.last_error.as_ref()).into_iter().collect::<Vec<_>>(),"unresolved_request":self.log.intent.as_ref().map(|op|&op.id)})
     }
-    fn status(&mut self, id: Option<&str>) -> Result<Value> {
+    fn request_view(&self, id: &str, record: Option<&Record>, outcome: &str) -> Value {
         let mut v = self.view();
-        if let Some(id) = id {
-            let found = self.probe(id);
-            let record = found.as_ref().ok().and_then(|d| d.record.as_ref());
-            v["request"] = json!({"id":id,"verified":record.is_some(),"record":record,
-                "applied_here":record.and_then(|r|self.log.applied.filter(|a|self.log.applying.is_none() && *a==r.ticket.candidate)).map(|a|a.version)});
+        let applied = record
+            .map(|r| r.ticket.candidate)
+            .filter(|a| self.log.history.get(&a.version) == Some(&a.digest));
+        v["request"] = json!({"id":id,"verified":outcome!="unknown","outcome":outcome,
+            "record":record,"applied_here":applied.map(|a|a.version)});
+        v
+    }
+    fn status(&mut self, id: Option<&str>) -> Result<Value> {
+        let Some(id) = id else { return Ok(self.view()) };
+        if !valid_request_id(id) {
+            return Err(err("invalid request ID"));
         }
-        Ok(v)
+        let lookup = self.probe(id);
+        let record = lookup.ok().and_then(|d| d.record);
+        if let Some(r) = &record {
+            return Ok(self.request_view(id, Some(r), "recorded"));
+        }
+        if let Some((commit, _)) = self.log.confirmations.get(id).cloned() {
+            let original = self.probe(&commit).ok().and_then(|d| d.record);
+            let rejected = original
+                .as_ref()
+                .is_some_and(|r| matches!(r.phase, Phase::Cancelled | Phase::Expired));
+            return Ok(self.request_view(
+                id,
+                original.as_ref(),
+                if rejected { "rejected" } else { "unknown" },
+            ));
+        }
+        Ok(self.request_view(id, None, "unknown"))
+    }
+    /// 最后一次按请求查询仍须属于当前任期和目标，再核验实际门禁才可报告本机成功。
+    fn success(&mut self, id: &str, t: &Ticket, phase: Phase, role: &Role) -> Result<Value> {
+        let sent = Instant::now();
+        let d = self.probe(id).map_err(unknown)?;
+        let record = d
+            .record
+            .as_ref()
+            .filter(|r| r.ticket == *t && r.phase == phase);
+        let pending = phase == Phase::Pending;
+        if &d.role != role
+            || record.is_none()
+            || self.log.applied != Some(t.candidate)
+            || self.log.applying.is_some()
+            || (!pending && d.confirmed != t.candidate)
+        {
+            return Err(unknown("role, decision or applied version changed"));
+        }
+        let gate = self.io.gate(role.term).map_err(unknown)?;
+        let deadline = d
+            .remaining_ms
+            .map(|ms| Bounds::sample(sent, Instant::now(), ms))
+            .transpose()?;
+        if !gate.connected().map_err(unknown)?
+            || !gate
+                .active(pending.then_some(t.candidate.version))
+                .map_err(unknown)?
+            || (pending
+                && (deadline.is_none_or(|b| Instant::now() >= b.early)
+                    || self.bounds.is_none_or(|b| Instant::now() >= b.early)))
+        {
+            return Err(unknown("candidate permit no longer active"));
+        }
+        Ok(self.request_view(id, record, "recorded"))
     }
     fn commit(&mut self, id: &str, config: Config, seconds: u64) -> Result<Value> {
+        if !valid_request_id(id) {
+            return Err(err("invalid request ID"));
+        }
+        if self.log.confirmations.contains_key(id) {
+            return Err(err("request parameters differ"));
+        }
         if config.contains_key("routes") {
             return Err(err("HA route executor not ready"));
         }
-        if seconds
+        let ms = seconds
             .checked_mul(1000)
-            .is_none_or(|v| v == 0 || v > u64::MAX / 2)
-        {
-            return Err(err("invalid confirmation window"));
+            .filter(|v| *v > 0)
+            .ok_or_else(|| err("invalid confirmation window"))?;
+        let now = Instant::now();
+        Bounds::sample(now, now, ms)?;
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(Error::other)?;
+        if wall.as_millis() + u128::from(ms) > u128::from(u64::MAX) {
+            return Err(err("confirmation deadline overflow"));
         }
         let bytes = ConfigImage::encode(&config, &[])?;
         self.tick()?;
@@ -449,7 +560,7 @@ impl<P: Peers> Node<P> {
                 && self.log.applied == Some(r.ticket.candidate)
                 && self.open.is_some_and(|(_, i, _)| i == r.ticket.candidate)
             {
-                return self.status(Some(id));
+                return self.success(id, &r.ticket, r.phase, &d.role);
             }
             return Err(err(
                 "request sealed or no longer applied; query request status",
@@ -497,7 +608,7 @@ impl<P: Peers> Node<P> {
             }
         };
         let activate = Command::Activate {
-            caller: d.role,
+            caller: d.role.clone(),
             receipt,
         };
         self.intent(id, activate.clone())?;
@@ -510,9 +621,20 @@ impl<P: Peers> Node<P> {
         {
             return Err(unknown("candidate not fully active"));
         }
-        self.status(Some(id))
+        self.success(id, &t, Phase::Pending, &d.role)
     }
     fn confirm(&mut self, id: &str, version: u64) -> Result<Value> {
+        if !valid_request_id(id) {
+            return Err(err("invalid request ID"));
+        }
+        if self
+            .log
+            .confirmations
+            .get(id)
+            .is_some_and(|(_, v)| *v != version)
+        {
+            return Err(err("request parameters differ"));
+        }
         self.tick()?;
         let d = self.current.clone().unwrap();
         self.owner(&d)?;
@@ -521,7 +643,7 @@ impl<P: Peers> Node<P> {
                 return Err(err("request parameters differ"));
             }
             if r.phase == Phase::Confirmed && self.log.applied == Some(r.ticket.candidate) {
-                return self.status(Some(id));
+                return self.success(id, &r.ticket, r.phase, &d.role);
             }
             return Err(err("confirmation not applied here; query request status"));
         }
@@ -545,9 +667,21 @@ impl<P: Peers> Node<P> {
         };
         self.intent(id, cmd.clone())?;
         self.check(&d.role, r.ticket.candidate, true)?;
-        self.io.decide(cmd).map_err(unknown)?;
+        {
+            let gate = self.io.gate(d.role.term)?;
+            if !gate.connected()?
+                || !gate.active(Some(version))?
+                || self.bounds.is_none_or(|b| Instant::now() >= b.early)
+            {
+                return Err(err(
+                    "cannot verify active configuration before confirmation",
+                ));
+            }
+            self.io.decide(cmd).map_err(unknown)?;
+        }
         self.tick().map_err(unknown)?;
         if self.log.applied != Some(r.ticket.candidate)
+            || self.open != Some((d.role.term, r.ticket.candidate, None))
             || self
                 .current
                 .as_ref()
@@ -555,6 +689,6 @@ impl<P: Peers> Node<P> {
         {
             return Err(unknown("confirmation not applied here"));
         }
-        self.status(Some(id))
+        self.success(id, &r.ticket, Phase::Confirmed, &d.role)
     }
 }
