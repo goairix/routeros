@@ -112,7 +112,7 @@ fn empty_standby_private_arbiter_and_missing_database() {
     assert_eq!(status["confirmed_version"], 41);
     assert!(status["role"]["owner"].is_null());
     fs::remove_file(lab.arb.join("ha-authority.json")).unwrap();
-    fails(lab.init(), "No such file");
+    fails(lab.init(), "database missing");
     assert!(!lab.arb.join("ha-authority.json").exists());
     assert!(
         !command(&lab.arb)
@@ -155,13 +155,13 @@ fn interrupted_bootstrap_resumes_at_every_persistent_boundary() {
         m["state"]["complete"] = false.into();
         fs::write(&journal, serde_json::to_vec(&m).unwrap()).unwrap();
         let writes = [
+            l.arb.join("ha-authority.json"),
             l.a.join("ha-backup.json"),
             l.a.join("state.json"),
             l.a.join("ha-replica.json"),
             l.b.join("ha-backup.json"),
             l.b.join("state.json"),
             l.b.join("ha-replica.json"),
-            l.arb.join("ha-authority.json"),
         ];
         for dst in &writes[persisted..] {
             if dst == &l.a.join("state.json") {
@@ -170,7 +170,7 @@ fn interrupted_bootstrap_resumes_at_every_persistent_boundary() {
                 fs::remove_file(dst).unwrap();
             }
         }
-        if persisted > 0 {
+        if persisted > 1 {
             fails(command(&l.a).arg("serve").output().unwrap(), "HA");
         }
         fails(
@@ -207,4 +207,30 @@ fn pending_snapshot_and_damaged_binding_are_preserved() {
         fs::read_to_string(l.a.join("state.json")).unwrap(),
         "broken"
     );
+}
+
+#[test]
+fn completed_bootstrap_never_recreates_a_missing_node() {
+    let l = Lab::new();
+    success(l.init());
+    fs::rename(&l.b, l.root.join("offline-b")).unwrap();
+    assert!(!l.init().status.success());
+    assert!(!l.b.exists(), "missing node directory recreated");
+}
+
+#[test]
+fn stale_incomplete_manifest_cannot_recreate_authority_after_binding() {
+    let l = Lab::new();
+    success(l.init());
+    let journal = l.arb.join("ha-bootstrap.json");
+    let mut m: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    m["state"]["complete"] = false.into();
+    fs::write(journal, m.to_string()).unwrap();
+    fs::rename(
+        l.arb.join("ha-authority.json"),
+        l.root.join("offline-authority"),
+    )
+    .unwrap();
+    assert!(!l.init().status.success());
+    assert!(!l.arb.join("ha-authority.json").exists());
 }

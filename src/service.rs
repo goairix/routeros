@@ -602,7 +602,7 @@ impl Manager {
     }
 }
 
-/// 运行唯一写入者，即使所有 CLI 均已退出，也会唤醒并检查待确认版本。
+/// 在已验证的无主引导阶段，通过现有 CLI 提供仲裁状态查询。
 pub(crate) fn serve_arbiter_status(dir: &Path, store: &Store, status: Value) -> Result<()> {
     for (request, response) in listen(dir, store)? {
         let reply = match request {
@@ -629,6 +629,7 @@ fn listen(dir: &Path, store: &Store) -> Result<mpsc::Receiver<Job>> {
     Ok(rx)
 }
 
+/// 运行单机写入者，即使所有 CLI 均已退出也检查待确认版本。
 pub fn serve(dir: &Path) -> Result<()> {
     let mut manager = Manager::open(dir)?;
     let rx = listen(dir, &manager.store)?;

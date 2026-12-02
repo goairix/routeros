@@ -148,6 +148,7 @@ struct History {
     version: u64,
     high_water: u64,
     bytes: Vec<u8>,
+    pristine: bool,
 }
 impl History {
     fn hash(&self) -> Option<[u8; 32]> {
@@ -202,6 +203,7 @@ impl History {
         }
         Ok(Self {
             original,
+            pristine: state.last_id == 0 && state.confirmed.config.is_empty() && managed.is_empty(),
             version: state.confirmed.id,
             high_water: state.last_id,
             bytes,
@@ -270,7 +272,6 @@ pub fn init(dir: &Path, file: &Path) -> Result<()> {
     let mut cfg: Config = serde_json::from_reader(fs::File::open(file)?)?;
     cfg.validate(dir)?;
     let mut coordinator = lock_init(&cfg.arbiter_dir)?;
-    let stores = [lock_init(&cfg.nodes[0].dir)?, lock_init(&cfg.nodes[1].dir)?];
     if coordinator.original()?.is_some()
         || coordinator.contains(Kind::Backup)?
         || coordinator.contains(Kind::Replica)?
@@ -289,6 +290,24 @@ pub fn init(dir: &Path, file: &Path) -> Result<()> {
     if prior.is_none() && coordinator.contains(Kind::Authority)? {
         return Err(Error::other("missing arbiter bootstrap record"));
     }
+    // 引导记录只可能在已取得三把锁后出现。恢复路径不创建丢失的目录或锁。
+    let lock_node = |n: &Node| {
+        if prior.is_some() {
+            Store::open_existing(&n.dir)
+        } else {
+            lock_init(&n.dir)
+        }
+    };
+    let stores = [lock_node(&cfg.nodes[0])?, lock_node(&cfg.nodes[1])?];
+    let has_database = coordinator.contains(Kind::Authority)?;
+    if !has_database
+        && (complete || stores[0].contains(Kind::Backup)? || stores[1].contains(Kind::Backup)?)
+    {
+        return Err(Error::new(
+            ErrorKind::NotFound,
+            "HA authority database missing after node binding",
+        ));
+    }
     let mut histories = Vec::new();
     for (i, store) in stores.iter().enumerate() {
         if store.contains(Kind::Bootstrap)? || store.contains(Kind::Authority)? {
@@ -304,8 +323,8 @@ pub fn init(dir: &Path, file: &Path) -> Result<()> {
     }
     let a = &histories[0];
     let b = &histories[1];
-    let source = if a.high_water == 0 { b } else { a };
-    if a.high_water > 0 && b.high_water > 0 && (a.version != b.version || a.bytes != b.bytes) {
+    let source = if a.pristine { b } else { a };
+    if !a.pristine && !b.pristine && (a.version != b.version || a.bytes != b.bytes) {
         return Err(Error::other("node baseline versions or images differ"));
     }
     let base = ImageRef {
@@ -334,6 +353,18 @@ pub fn init(dir: &Path, file: &Path) -> Result<()> {
             .create_ha(Kind::Bootstrap, &manifest)
             .map_err(SaveError::into_io)?;
     }
+    // 无主仲裁库先于任何节点备份或绑定持久化。有节点证据后，缺库一律保留现场。
+    let mut authority = if has_database {
+        Authority::open(coordinator, &checkpoint)?
+    } else {
+        Authority::create(
+            coordinator,
+            cfg.cluster.clone(),
+            cfg.ids(),
+            base,
+            high_water,
+        )?
+    };
     let mut replicas = Vec::new(); // 两把节点写锁均持有至 complete 落盘。
     for (i, mut store) in stores.into_iter().enumerate() {
         let h = &histories[i];
@@ -376,17 +407,6 @@ pub fn init(dir: &Path, file: &Path) -> Result<()> {
         }
         replicas.push(replica);
     }
-    let mut authority = if complete || coordinator.contains(Kind::Authority)? {
-        Authority::open(coordinator, &checkpoint)?
-    } else {
-        Authority::create(
-            coordinator,
-            cfg.cluster.clone(),
-            cfg.ids(),
-            base,
-            high_water,
-        )?
-    };
     if !complete {
         manifest.complete = true;
         authority

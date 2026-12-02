@@ -350,3 +350,83 @@ fn multipath_inventory_writer_exclusion_and_update() {
     lab.wait(|| lab.cli(&["status"])["route_phase"] == "conflict");
     assert!(paths("-4", dst).contains("192.0.2.9"));
 }
+
+#[test]
+#[ignore = "requires an isolated Linux network namespace and mount capability"]
+fn bootstrap_verifies_owned_routes_in_node_namespace() {
+    if !isolated("bootstrap_verifies_owned_routes_in_node_namespace") {
+        return;
+    }
+    let mut node = Lab::new();
+    let route = json!({"destination":"198.51.100.0/24","dev":"wan0","metric":100});
+    good(node.commit(vec![route], "30s"));
+    node.cli(&["confirm", "1"]);
+    node.stop();
+    let old = fs::read(node.dir.join("state.json")).unwrap();
+    let ns = format!("ros-ha-bootstrap-{}", std::process::id());
+    ip(&["netns", "attach", &ns, &std::process::id().to_string()]);
+    struct Scope(String, PathBuf);
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            let _ = Command::new("ip").args(["netns", "del", &self.0]).status();
+            let _ = fs::remove_dir_all(&self.1);
+        }
+    }
+    let scope = Scope(
+        ns,
+        std::env::temp_dir().join(format!("ros-import-{}", std::process::id())),
+    );
+    fs::DirBuilder::new().mode(0o700).create(&scope.1).unwrap();
+    let arb = scope.1.join("arb");
+    let other = scope.1.join("b");
+    let file = scope.1.join("config.json");
+    fs::write(&file,json!({"cluster":"lab","arbiter_dir":arb,"nodes":[{"id":"A","dir":node.dir,"netns":scope.0,"ports":["a-lan"]},{"id":"B","dir":other,"ports":["b-lan"]}]}).to_string()).unwrap();
+    let init = || {
+        Command::new("unshare")
+            .args(["--net", env!("CARGO_BIN_EXE_routeros"), "--state-dir"])
+            .arg(&arb)
+            .args(["ha", "init", "--config"])
+            .arg(&file)
+            .output()
+            .unwrap()
+    };
+    ip(&[
+        "route",
+        "del",
+        "198.51.100.0/24",
+        "dev",
+        "wan0",
+        "metric",
+        "100",
+    ]);
+    let rejected = init();
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("route conflict"),
+        "{}",
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+    assert_eq!(fs::read(node.dir.join("state.json")).unwrap(), old);
+    ip(&[
+        "route",
+        "add",
+        "198.51.100.0/24",
+        "dev",
+        "wan0",
+        "metric",
+        "100",
+        "proto",
+        "static",
+    ]);
+    good(init());
+    let replica = routeros::ha::replica::Replica::open(
+        routeros::store::Store::open_existing(&other).unwrap(),
+        "lab",
+        "B",
+        "A",
+    )
+    .unwrap();
+    let image = routeros::ha::ConfigImage::decode(replica.image(replica.base()).unwrap()).unwrap();
+    assert_eq!(image.managed.len(), 1);
+    assert_eq!(image.managed[0].destination, "198.51.100.0/24");
+}
