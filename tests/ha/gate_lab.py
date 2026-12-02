@@ -445,9 +445,77 @@ def old_owner_stays_isolated(lab):
     assert lab.status()["term"] == 3
 
 
+def node_cli_timed_configuration(lab):
+    def cli(n, *args, check=True):
+        return run(CLI, "--state-dir", str(lab.root / n), *args, check=check)
+
+    def wait(check):
+        end = time.monotonic() + 5
+        while not check():
+            assert time.monotonic() < end, "node recovery timed out"
+            time.sleep(0.05)
+
+    def start(n):
+        proc = subprocess.Popen([CLI, "--state-dir", str(lab.root / n), "serve"])
+        lab.stack.callback(lab.stop, proc)
+        wait(lambda: cli(n, "status", check=False).returncode == 0)
+        return proc
+
+    config = lab.root / "office.json"
+    config.write_text('{"site":"office","value":184467440737095516188}')
+    args = ["commit", "--file", str(config), "--confirm-within"]
+    a = start("a")
+    start("b")
+    lab.promote("A", 1)
+    wait(lambda: json.loads(cli("a", "status").stdout)["gate"] == "open")
+    first = cli("a", *args, "2s")
+    request = first.stderr.split("request-id ")[1].splitlines()[0]
+    assert json.loads(first.stdout)["pending_id"] == 1
+    # 不调用 CLI，独立读取节点持久现场，观察超时恢复。
+    def rolled_back():
+        with (lab.root / "a" / "ha-node.json").open() as f:
+            state = json.load(f)["state"]
+            return state["applied"]["version"] == 0 and state["applying"] is None
+
+    wait(rolled_back)
+    history = json.loads(cli("a", "status", "--request-id", request).stdout)["request"]
+    assert history["record"]["phase"] == "expired"
+    second = json.loads(cli("a", *args, "15s", "--request-id", "office2").stdout)
+    assert second["pending_id"] == 2
+    # 原主退出后，B 用本机已暂存的正文继承原期限。确认无需原主在线。
+    lab.stop(a)
+    lab.promote("B", 2)
+    wait(lambda: json.loads(cli("b", "status").stdout)["current_version"] == 2)
+    lab.pin(2)
+    lab.probes(True)
+    assert json.loads(cli("b", "status").stdout)["deadline_ms"] == second["deadline_ms"]
+    assert (
+        json.loads(cli("b", "confirm", "2", "--request-id", "confirm2").stdout)[
+            "confirmed_version"
+        ]
+        == 2
+    )
+    lab.stop(lab.server)
+    lab.start()
+    assert (
+        json.loads(cli("b", "status", "--request-id", "confirm2").stdout)["request"][
+            "record"
+        ]["phase"]
+        == "confirmed"
+    )
+    assert cli("b", *args, "15s", "--request-id", "office3", check=False).returncode
+    assert (
+        json.loads(cli("b", "status", "--request-id", "office3").stdout)["request"][
+            "record"
+        ]["phase"]
+        == "cancelled"
+    )
+
+
 if __name__ == "__main__":
     with contextlib.ExitStack() as stack:
         {
+            "node_cli_timed_configuration": node_cli_timed_configuration,
             "paused_manager_stops_transit": paused_manager_stops_transit,
             "old_owner_stays_isolated": old_owner_stays_isolated,
         }[CASE](Lab(stack))

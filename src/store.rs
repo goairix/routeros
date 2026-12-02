@@ -44,6 +44,8 @@ pub enum HaSnapshot {
     Backup,
     /// 隔离控制器在节点目录独立保存的最新角色证据。
     Fence,
+    /// 节点协调器的绑定配置、发送意图与本机应用记录。
+    Node,
 }
 
 impl HaSnapshot {
@@ -54,6 +56,7 @@ impl HaSnapshot {
             Self::Bootstrap => "ha-bootstrap.json",
             Self::Backup => "ha-backup.json",
             Self::Fence => "ha-fence.json",
+            Self::Node => "ha-node.json",
         }
     }
 }
@@ -82,6 +85,13 @@ impl SaveError {
                 Error::other(format!("snapshot replaced, directory sync failed: {e}"))
             }
         }
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        // 并发 fork 到 exec 之间，子进程可短暂持有相同的打开文件描述。持有者退出时显式释放锁。
+        let _ = self._lock.unlock();
     }
 }
 
@@ -123,10 +133,13 @@ impl Store {
 
     /// 仅清理遗留的套接字，保留同名的其他目录项供排查。
     pub fn remove_stale_socket(&self) -> Result<()> {
-        let path = self.dir.join("control.sock");
+        self.remove_socket("control.sock")
+    }
+    pub(crate) fn remove_socket(&self, name: &str) -> Result<()> {
+        let path = self.dir.join(name);
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_socket() => fs::remove_file(path),
-            Ok(_) => Err(Error::other("control.sock exists and is not a socket")),
+            Ok(_) => Err(Error::other(format!("{name} exists and is not a socket"))),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
         }
@@ -167,6 +180,7 @@ impl Store {
     /// 快照路径不存在时初始化；已有但不可读的快照须原样保留。
     pub fn load(&self) -> Result<State> {
         for kind in [
+            HaSnapshot::Node,
             HaSnapshot::Fence,
             HaSnapshot::Backup,
             HaSnapshot::Replica,
@@ -197,7 +211,11 @@ impl Store {
 
     /// 必读且校验 HA 头部。旧单机快照或空目录不能替代缺失的 HA 决定。
     pub fn read_ha<T: DeserializeOwned>(&self, kind: HaSnapshot) -> Result<T> {
-        let path = self.dir.join(kind.name());
+        Self::read_at(&self.dir, kind)
+    }
+    /// 原子替换的只读快照。读取者须另以绑定证据核对其身份，不凭该视图修改仲裁状态。
+    pub(crate) fn read_at<T: DeserializeOwned>(dir: &Path, kind: HaSnapshot) -> Result<T> {
+        let path = dir.join(kind.name());
         if !fs::symlink_metadata(&path)?.is_file() {
             return Err(Error::other("HA snapshot must be a regular file"));
         }

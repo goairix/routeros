@@ -193,7 +193,7 @@ impl ForwardGate {
         }
         Ok(())
     }
-    fn owner(&self, term: u64) -> Result<()> {
+    pub(super) fn owner(&self, term: u64) -> Result<()> {
         let rows = self.validate()?;
         let rules = Self::rules_for(&rows, "forward");
         if term == 0
@@ -232,6 +232,11 @@ impl ForwardGate {
     }
     /// earliest 是节点计入往返耗时及漂移后得到的最早到期时刻。同一版本只可使用已有元素。
     pub fn candidate(&self, term: u64, version: u64, earliest: Instant) -> Result<()> {
+        self.prepare(term, version, earliest)?;
+        self.allow_candidate(term, version, earliest)
+    }
+    /// 关闭转发并验证内核到期元素，调用方可在仍然封锁时应用正文。
+    pub(super) fn prepare(&self, term: u64, version: u64, earliest: Instant) -> Result<()> {
         self.owner(term)?;
         let rows = self.validate()?;
         let sets: Vec<_> = rows.iter().filter_map(|r| r.get("set")).collect();
@@ -306,6 +311,14 @@ impl ForwardGate {
         {
             return Err(Error::other("kernel expiry exceeds safe bound"));
         }
+        Ok(())
+    }
+    pub(super) fn allow_candidate(&self, term: u64, version: u64, earliest: Instant) -> Result<()> {
+        self.owner(term)?;
+        if Instant::now() >= earliest {
+            return Err(Error::other("candidate expired before release"));
+        }
+        let name = format!("v{version}");
         // 此批只引用已开始倒数的集合。即使在这里暂停，恢复也不能续期。
         self.batch(&format!(
             "add rule {TABLE} transit meta nfproto @{name} accept"

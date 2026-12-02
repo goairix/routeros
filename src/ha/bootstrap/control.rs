@@ -55,7 +55,7 @@ pub(super) fn serve(dir: &Path, cfg: Config, store: Store, seed: Checkpoint) -> 
             }
         }
     }
-    let socket = ArbiterSocket::bind(dir, authority.store_mut())?;
+    let socket = ArbiterSocket::cluster(dir, authority.store_mut(), &ids)?;
     let mut uncertain = false;
     socket.serve(|req| {
         if uncertain {
@@ -63,6 +63,38 @@ pub(super) fn serve(dir: &Path, cfg: Config, store: Store, seed: Checkpoint) -> 
         }
         let (node, expected, rejoin) = match req {
             Request::Status => return status(&authority),
+            Request::FromNode(node, cmd) => {
+                if let Command::Register { caller, .. }
+                | Command::Activate { caller, .. }
+                | Command::ConfirmAs { caller, .. }
+                | Command::Cancel { caller, .. } = &*cmd
+                    && caller.owner.as_ref() != Some(&node)
+                {
+                    return Err(Error::other("caller differs from bound node endpoint"));
+                }
+                if matches!(*cmd, Command::Handover { .. } | Command::Confirm { .. }) {
+                    return Err(Error::other(
+                        "operation requires fenced promotion or identified confirmation",
+                    ));
+                }
+                let prior = authority.status()?.checkpoint;
+                let result = authority.decide(*cmd, ClockSample::linux()?);
+                // 被拒绝的命令也可能先推进到期决定；每个新指纹须与两端证据一起发布。
+                uncertain = true;
+                let current = authority.status()?.checkpoint;
+                if current != prior {
+                    let next = Witness {
+                        checkpoint: current,
+                        topology: topology.clone(),
+                    };
+                    for s in &mut stores {
+                        s.save_ha(Kind::Fence, &next).map_err(SaveError::into_io)?;
+                    }
+                    witness = Some(next);
+                }
+                uncertain = false;
+                return Ok(serde_json::to_value(result?)?);
+            }
             Request::Promote { node, expected } => (node, expected, false),
             Request::Rejoin { node, expected } => (node, expected, true),
             _ => return Err(Error::other("unsupported arbiter operation")),

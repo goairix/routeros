@@ -2,12 +2,12 @@ use routeros::service::{self, FRAME_LIMIT, Request};
 use std::{
     env,
     fs::File,
-    io::{Error, Read, Result},
+    io::{Error, Read, Result, Write},
     path::Path,
     process::ExitCode,
 };
 
-const USAGE: &str = "routeros --state-dir DIR {serve | ha init --config FILE | ha arbiter | ha promote --node ID | ha rejoin --node ID | status | route show | route reconcile | confirm ID | commit --file PATH --confirm-within 30s}";
+const USAGE: &str = "routeros --state-dir DIR {serve | ha init --config FILE | ha arbiter | ha promote --node ID | ha rejoin --node ID | status [--request-id ID] | route show | route reconcile | confirm ID [--request-id ID] | commit --file PATH --confirm-within 30s [--request-id ID]}";
 
 /// serve 在本进程管理配置；其他子命令读入参数并联系同一状态目录的服务。
 fn run() -> Result<()> {
@@ -19,6 +19,24 @@ fn run() -> Result<()> {
         return Err(Error::other(USAGE));
     }
     let dir = Path::new(dir);
+    let (rest, explicit) = match rest {
+        [args @ .., flag, id] if flag == "--request-id" => {
+            let id = id
+                .to_str()
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 128
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+                })
+                .ok_or_else(|| Error::other("invalid request ID"))?;
+            (args, Some(id.to_owned()))
+        }
+        other => (other, None),
+    };
+    if explicit.is_some() && !matches!(operation.to_str(), Some("status" | "commit" | "confirm")) {
+        return Err(Error::other(USAGE));
+    }
     let req = match (operation.to_str(), rest) {
         (Some("ha"), [init, flag, file]) if init == "init" && flag == "--config" => {
             return routeros::ha::bootstrap::init(dir, Path::new(file));
@@ -78,6 +96,42 @@ fn run() -> Result<()> {
             }
         }
         _ => return Err(Error::other(USAGE)),
+    };
+    let req = match req {
+        Request::Status if explicit.is_some() => Request::Lookup {
+            request: explicit.unwrap(),
+        },
+        Request::Commit { .. } | Request::Confirm { .. }
+            if explicit.is_some() || routeros::ha::bootstrap::candidate_node(dir)? =>
+        {
+            use ring::rand::{SecureRandom, SystemRandom};
+            let id = match explicit {
+                Some(v) => v,
+                None => {
+                    let mut bytes = [0u8; 16];
+                    SystemRandom::new()
+                        .fill(&mut bytes)
+                        .map_err(|_| Error::other("cannot generate request ID"))?;
+                    bytes.iter().map(|b| format!("{b:02x}")).collect()
+                }
+            };
+            let mut stderr = std::io::stderr().lock();
+            writeln!(stderr, "request-id {id}")?;
+            stderr.flush()?;
+            match req {
+                Request::Commit { config, seconds } => Request::HaCommit {
+                    request: id,
+                    config,
+                    seconds,
+                },
+                Request::Confirm { id: version } => Request::HaConfirm {
+                    request: id,
+                    id: version,
+                },
+                _ => unreachable!(),
+            }
+        }
+        r => r,
     };
     println!("{}", service::call(dir, req)?);
     Ok(())

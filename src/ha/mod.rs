@@ -3,7 +3,7 @@
 //! [`bootstrap::init`] 从已确认的单机配置建立双端基线，集群初始为无主状态。
 //! [`wire`] 通过本机私有 Unix 套接字传输基线和候选正文。备机由 [`replica::Replica::stage`]
 //! 核验并持久保存正文后返回回执。主机申请让候选生效时，[`authority`] 核对任期和回执，
-//! 并持久记录决定。换任后，已获准的待确认版本沿用登记时的截止时间。
+//! 并持久记录决定。[`node`] 串行协调配置提交、限时确认和到期恢复。换任后，节点重新采样并沿用原截止时间。
 //!
 //! [`ConfigImage`] 包含配置和已核实的受管路由集合，两端对传输的原始字节计算 [`digest`]。
 //! 接口索引、MAC 地址和内核操作日志由各节点保存在本机，用于核对路由所有权。
@@ -13,6 +13,7 @@
 
 pub mod authority;
 pub mod bootstrap;
+pub mod node;
 
 use crate::{
     routes::{Route, normalize_routes},

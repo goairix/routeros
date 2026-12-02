@@ -79,7 +79,7 @@ pub struct Record {
 }
 
 /// 进程内命令。调用层须用已认证端点确定 caller，换任只允许隔离控制器提交。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Command {
     /// 在当前已确认基线上预留版本及绝对期限。
     Register {
@@ -97,6 +97,15 @@ pub enum Command {
         request: String,
         version: u64,
     },
+    /// 同一次持久替换记录确认命令的独立请求标识与所确认的版本。
+    ConfirmAs {
+        caller: Role,
+        request: String,
+        version: u64,
+        id: String,
+    },
+    /// 查询可以返回空记录，调用方仍须保留未核实的发送意图。
+    Probe { id: String },
     /// 准备失败只能撤销登记，应用失败只能撤销 Pending。
     Cancel {
         caller: Role,
@@ -117,7 +126,7 @@ pub enum Command {
 pub struct Checkpoint([u8; 32]);
 
 /// 任期和基线总是当前值，指定请求的 record 也可能是历史终态。
-#[derive(Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Decision {
     pub role: Role,
     pub confirmed: ImageRef,
@@ -137,6 +146,9 @@ struct Ledger {
     initial: ImageRef,
     initial_high_water: u64,
     records: Vec<Record>,
+    /// 确认请求标识指向原提交，旧快照未写此字段时保持原指纹。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    confirmations: std::collections::BTreeMap<String, String>,
     /// 仅最后一条记录可以在途，终态清空窗口。
     #[serde(deserialize_with = "Option::deserialize")]
     window: Option<Window>,
@@ -189,6 +201,14 @@ impl Ledger {
             || self.initial.version > self.initial_high_water
         {
             return Err(Error::other("invalid authority bootstrap or role"));
+        }
+        for (id, commit) in &self.confirmations {
+            if id.is_empty()
+                || self.find(id).is_ok()
+                || self.records[self.find(commit)?].phase != Phase::Confirmed
+            {
+                return Err(Error::other("invalid confirmation request binding"));
+            }
         }
         let mut base = self.initial;
         let mut version = self.initial_high_water;
@@ -287,6 +307,7 @@ impl Authority {
             initial,
             initial_high_water,
             records: Vec::new(),
+            confirmations: Default::default(),
             window: None,
         };
         ledger.validate()?;
@@ -353,10 +374,43 @@ impl Authority {
         if let Some(sample) = self.retry_clock.take() {
             self.advance(&sample, false)?;
         }
-        let history_only = matches!(&command, Command::Lookup { request }
+        let lookup = match &command {
+            Command::Probe { id } => self
+                .ledger
+                .find(self.ledger.confirmations.get(id).unwrap_or(id))
+                .ok(),
+            _ => None,
+        };
+        let history_only = lookup.is_some_and(|i| !self.ledger.records[i].phase.live())
+            || matches!(&command, Command::Lookup { request }
             if self.ledger.find(request).is_ok_and(|i| !self.ledger.records[i].phase.live()));
         let remaining = self.advance(&now, history_only)?;
         match command {
+            Command::Probe { .. } => Ok(self.reply(lookup, remaining)),
+            Command::ConfirmAs {
+                caller,
+                request,
+                version,
+                id,
+            } => {
+                let i = self.target(&caller, &request, version)?;
+                if self.ledger.confirmations.get(&id) == Some(&request) {
+                    return Ok(self.reply(Some(i), remaining));
+                }
+                if id.is_empty()
+                    || self.ledger.confirmations.contains_key(&id)
+                    || self.ledger.find(&id).is_ok()
+                    || self.ledger.records[i].phase != Phase::Pending
+                {
+                    return Err(Error::other("invalid confirmation request or version"));
+                }
+                let mut state = self.ledger.clone();
+                state.confirmations.insert(id, request);
+                state.records[i].phase = Phase::Confirmed;
+                state.window = None;
+                self.save(state)?;
+                Ok(self.reply(Some(i), None))
+            }
             Command::Tick => Ok(self.reply(active, remaining)),
             Command::Lookup { request } => {
                 Ok(self.reply(Some(self.ledger.find(&request)?), remaining))
@@ -382,6 +436,7 @@ impl Authority {
                     return Ok(self.reply(Some(i), remaining));
                 }
                 if request.is_empty()
+                    || self.ledger.confirmations.contains_key(&request)
                     || base != self.ledger.confirmed()
                     || self.ledger.live().is_some()
                 {

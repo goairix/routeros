@@ -54,3 +54,9 @@ fn paused_manager_stops_transit() {
 fn old_owner_stays_isolated() {
     run("old_owner_stays_isolated")
 }
+
+#[test]
+#[ignore = "requires isolated Linux nftables and network namespaces"]
+fn node_cli_timed_configuration() {
+    run("node_cli_timed_configuration")
+}

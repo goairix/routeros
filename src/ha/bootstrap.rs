@@ -405,7 +405,7 @@ pub fn init(dir: &Path, file: &Path) -> Result<()> {
         if !complete {
             store.bind_node(&binding)?;
         }
-        let replica = if complete || store.contains(Kind::Replica)? {
+        let mut replica = if complete || store.contains(Kind::Replica)? {
             Replica::open(store, &cfg.cluster, &n.id, peer)?
         } else {
             Replica::create(
@@ -424,6 +424,7 @@ pub fn init(dir: &Path, file: &Path) -> Result<()> {
         {
             return Err(Error::other("replica differs from bootstrap baseline"));
         }
+        replica.bind_coordinator(&cfg.arbiter_dir)?;
         replicas.push(replica);
     }
     if !complete {
@@ -471,6 +472,75 @@ fn read_binding(dir: &Path) -> Result<Binding> {
     Ok(h)
 }
 
+/// 单机状态不经 HA 打开。已绑定节点在取得目录锁后核实完整引导记录和配置摘要。
+pub fn candidate_node(dir: &Path) -> Result<bool> {
+    match fs::symlink_metadata(dir.join("ha-backup.json")) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+pub(super) struct NodeSetup {
+    pub name: String,
+    pub namespace: String,
+    pub arbiter: PathBuf,
+    pub local: super::wire::Endpoint,
+    pub remote: super::wire::Endpoint,
+    pub replica: Replica,
+    pub journal: super::node::Journal,
+}
+pub(super) fn open_node(dir: &Path) -> Result<NodeSetup> {
+    let dir = location(dir)?;
+    let store = Store::open_existing(&dir)?;
+    let binding =
+        read_binding(&dir).map_err(|e| Error::other(format!("invalid HA node binding: {e}")))?;
+    let backup: Backup = store.read_ha(Kind::Backup)?;
+    if binding != backup.binding {
+        return Err(Error::other("HA backup binding differs"));
+    }
+    let journal: super::node::Journal = store.read_ha(Kind::Node).map_err(|e| {
+        Error::other(format!(
+            "HA node journal unavailable (start arbiter to migrate legacy nodes): {e}"
+        ))
+    })?;
+    let arbiter = journal.arbiter().to_owned();
+    let m: Manifest = Store::read_at(&arbiter, Kind::Bootstrap)?;
+    let i = m
+        .config
+        .nodes
+        .iter()
+        .position(|n| n.dir == dir)
+        .ok_or_else(|| Error::other("HA node directory mismatch"))?;
+    if !m.complete
+        || m.config.arbiter_dir != arbiter
+        || m.binding(i)? != binding
+        || m.config.fence_netns.is_none()
+    {
+        return Err(Error::other(
+            "HA node requires completed bootstrap and a configured fencer",
+        ));
+    }
+    let local = replication_endpoint(&dir)?;
+    let remote = super::wire::Endpoint {
+        path: m.config.nodes[1 - i].dir.join("peer.sock"),
+        cluster: binding.cluster.clone(),
+        node: binding.peer.clone(),
+        peer: binding.node.clone(),
+    };
+    Ok(NodeSetup {
+        name: binding.node.clone(),
+        namespace: m.config.nodes[i]
+            .netns
+            .clone()
+            .ok_or_else(|| Error::other("missing router namespace"))?,
+        arbiter: arbiter.join(format!("node-{i}.sock")),
+        local,
+        remote,
+        replica: Replica::open(store, &binding.cluster, &binding.node, &binding.peer)?,
+        journal,
+    })
+}
+
 /// 按节点独立证据重开仲裁器；配置隔离命名空间后允许显式换任。
 pub fn serve(dir: &Path) -> Result<()> {
     let store = Store::open_existing(dir)?;
@@ -490,6 +560,18 @@ pub fn serve(dir: &Path) -> Result<()> {
         let header = read_binding(&n.dir)?;
         if header != m.binding(i)? {
             return Err(Error::other("node evidence differs from arbiter seed"));
+        }
+    }
+    // 旧引导没有端点定位信息。只在已核实的集群中升级，已有协调标记的副本会拒绝补建日志。
+    for (i, n) in cfg.nodes.iter().enumerate() {
+        if !n.dir.join("ha-node.json").try_exists()? {
+            let mut replica = Replica::open(
+                Store::open_existing(&n.dir)?,
+                &cfg.cluster,
+                &n.id,
+                &cfg.nodes[1 - i].id,
+            )?;
+            replica.bind_coordinator(dir.canonicalize()?.as_path())?;
         }
     }
     #[cfg(target_os = "linux")]

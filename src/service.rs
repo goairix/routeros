@@ -36,6 +36,23 @@ const MAX_CLIENTS: usize = 32;
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 /// 每次本地连接处理一个管理请求。
 pub enum Request {
+    /// 绑定节点通过私有套接字访问配置仲裁。角色换任始终经过独立的物理隔离流程。
+    Decide(Box<crate::ha::authority::Command>),
+    /// 只由监听线程写入本机已绑定端点的身份，不能从线路反序列化。
+    #[serde(skip)]
+    FromNode(String, Box<crate::ha::authority::Command>),
+    HaCommit {
+        request: String,
+        config: Config,
+        seconds: u64,
+    },
+    HaConfirm {
+        request: String,
+        id: u64,
+    },
+    Lookup {
+        request: String,
+    },
     /// 实验仲裁器隔离旧主后换任；返回节点只能在关闭本地门禁后重接端口。
     Promote {
         node: String,
@@ -52,9 +69,14 @@ pub enum Request {
     /// 核对现场并继续上次未能完成的恢复。
     Reconcile,
     /// 仅确认与 id 匹配的变更。
-    Confirm { id: u64 },
+    Confirm {
+        id: u64,
+    },
     /// 临时应用配置，seconds 指定确认窗口的秒数。
-    Commit { config: Config, seconds: u64 },
+    Commit {
+        config: Config,
+        seconds: u64,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -121,7 +143,10 @@ fn send_frame(stream: &mut UnixStream, msg: &impl Serialize) -> Result<()> {
 /// 发送一次 CLI 请求；若变更响应丢失，调用方可查询状态核对结果。
 pub fn call(dir: &Path, req: Request) -> Result<Value> {
     private_dir(dir)?;
-    let mut stream = UnixStream::connect(dir.join("control.sock"))?;
+    call_socket(&dir.join("control.sock"), req)
+}
+pub(crate) fn call_socket(path: &Path, req: Request) -> Result<Value> {
+    let mut stream = UnixStream::connect(path)?;
     send_frame(&mut stream, &req)?;
     read_response(&stream)
 }
@@ -163,7 +188,7 @@ fn send_response(stream: &mut UnixStream, reply: Reply) -> Result<()> {
 
 type Job = (Request, Sender<Reply>);
 /// 将套接字读写交给连接线程，状态变更统一送往串行处理循环。
-fn accept_clients(listener: UnixListener, jobs: Sender<Job>) -> Result<()> {
+fn accept_clients(listener: UnixListener, jobs: Sender<Job>, node: Option<String>) -> Result<()> {
     let clients = Arc::new(());
     for conn in listener.incoming() {
         let mut stream = match conn {
@@ -176,10 +201,16 @@ fn accept_clients(listener: UnixListener, jobs: Sender<Job>) -> Result<()> {
         }
         let slot = clients.clone();
         let jobs = jobs.clone();
+        let node = node.clone();
         thread::Builder::new().spawn(move || {
             let _slot = slot;
             let reply = (|| -> Result<Reply> {
                 let req = serde_json::from_slice(&read_frame(&mut BufReader::new(&stream))?)?;
+                let req = match (node, req) {
+                    (Some(node), Request::Decide(c)) => Request::FromNode(node, c),
+                    (Some(_), _) => return Err(Error::other("node arbitration endpoint required")),
+                    (None, req) => req,
+                };
                 let (tx, rx) = mpsc::channel();
                 jobs.send((req, tx)).map_err(Error::other)?;
                 rx.recv().map_err(Error::other)
@@ -481,7 +512,13 @@ impl Manager {
         self.expire(now)?;
         let journal = self.state.routes.as_ref().and_then(|r| r.journal.as_ref());
         match req {
-            Request::Promote { .. } | Request::Rejoin { .. } => {
+            Request::Decide(_)
+            | Request::FromNode(..)
+            | Request::HaCommit { .. }
+            | Request::HaConfirm { .. }
+            | Request::Lookup { .. }
+            | Request::Promote { .. }
+            | Request::Rejoin { .. } => {
                 return Ok(Reply::Err("HA arbiter required".into()));
             }
             Request::Status => {
@@ -591,6 +628,11 @@ impl Manager {
             | Request::RouteShow
             | Request::Reconcile
             | Request::Promote { .. }
+            | Request::Decide(_)
+            | Request::FromNode(..)
+            | Request::HaCommit { .. }
+            | Request::HaConfirm { .. }
+            | Request::Lookup { .. }
             | Request::Rejoin { .. } => unreachable!(),
             Request::Commit { config, seconds } => candidate.commit(config, seconds, now),
             Request::Confirm { id } => candidate.confirm(id),
@@ -624,6 +666,39 @@ impl ArbiterSocket {
     pub(crate) fn bind(dir: &Path, store: &Store) -> Result<Self> {
         Ok(Self(listen(dir, store)?))
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn cluster(dir: &Path, store: &Store, nodes: &[String; 2]) -> Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        start_listener(dir, store, "control.sock", None, tx.clone())?;
+        for (i, n) in nodes.iter().enumerate() {
+            start_listener(
+                dir,
+                store,
+                &format!("node-{i}.sock"),
+                Some(n.clone()),
+                tx.clone(),
+            )?;
+        }
+        Ok(Self(rx))
+    }
+    /// 有界等待让节点在没有管理连接时继续处理原确认期限。
+    pub(crate) fn poll(
+        &self,
+        wait: Duration,
+        handle: impl FnOnce(Request) -> Result<Value>,
+    ) -> Result<()> {
+        match self.0.recv_timeout(wait) {
+            Ok((request, response)) => {
+                let reply = handle(request)
+                    .map(Reply::Ok)
+                    .unwrap_or_else(|e| Reply::Err(e.to_string()));
+                let _ = response.send(reply);
+                Ok(())
+            }
+            Err(RecvTimeoutError::Timeout) => Ok(()),
+            Err(RecvTimeoutError::Disconnected) => Err(Error::other("management listener stopped")),
+        }
+    }
     pub(crate) fn serve(self, mut handle: impl FnMut(Request) -> Result<Value>) -> Result<()> {
         for (request, response) in self.0 {
             let reply = handle(request)
@@ -637,21 +712,34 @@ impl ArbiterSocket {
 
 /// 单机与仲裁器共用私有管理套接字、连接数限制和逐帧超时。
 fn listen(dir: &Path, store: &Store) -> Result<mpsc::Receiver<Job>> {
-    store.remove_stale_socket()?;
-    let path = dir.join("control.sock");
-    let listener = UnixListener::bind(&path)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     let (tx, rx) = mpsc::channel();
+    start_listener(dir, store, "control.sock", None, tx)?;
+    Ok(rx)
+}
+fn start_listener(
+    dir: &Path,
+    store: &Store,
+    name: &str,
+    node: Option<String>,
+    tx: Sender<Job>,
+) -> Result<()> {
+    store.remove_socket(name)?;
+    let path = dir.join(name);
+    let listener = UnixListener::bind(&path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     thread::Builder::new().spawn(move || {
-        if let Err(e) = accept_clients(listener, tx) {
+        if let Err(e) = accept_clients(listener, tx, node) {
             eprintln!("socket listener failed: {e}")
         }
     })?;
-    Ok(rx)
+    Ok(())
 }
 
 /// 运行单机写入者，即使所有 CLI 均已退出也检查待确认版本。
 pub fn serve(dir: &Path) -> Result<()> {
+    if crate::ha::bootstrap::candidate_node(dir)? {
+        return crate::ha::node::serve(dir);
+    }
     let mut manager = Manager::open(dir)?;
     let rx = listen(dir, &manager.store)?;
     loop {

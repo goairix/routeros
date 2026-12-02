@@ -44,6 +44,8 @@ struct Staged {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    coordinated: bool,
     cluster: String,
     node: String,
     peer: String,
@@ -56,8 +58,8 @@ struct State {
 impl State {
     fn check_ticket(&self, t: &Ticket) -> Result<()> {
         if t.origin.cluster != self.cluster
-            || t.origin.owner.as_ref() != Some(&self.peer)
-            || t.standby != self.node
+            || !((t.origin.owner.as_ref() == Some(&self.peer) && t.standby == self.node)
+                || (t.origin.owner.as_ref() == Some(&self.node) && t.standby == self.peer))
             || t.origin.term == 0
             || t.request.is_empty()
             || t.base.version >= t.candidate.version
@@ -116,6 +118,7 @@ impl Replica {
         high_water: u64,
     ) -> Result<Self> {
         let state = State {
+            coordinated: false,
             cluster: cluster.into(),
             node: node.into(),
             peer: peer.into(),
@@ -143,6 +146,32 @@ impl Replica {
             state,
             frozen: false,
         })
+    }
+    /// 老副本仅首次升级可创建节点日志。一旦标记持久化，重开不得补建丢失的发送意图。
+    pub(super) fn bind_coordinator(&mut self, arbiter: &std::path::Path) -> Result<()> {
+        use super::node::Journal;
+        if !self.state.coordinated && !self.store.contains(HaSnapshot::Node)? {
+            self.store
+                .create_ha(HaSnapshot::Node, &Journal::new(arbiter))
+                .map_err(SaveError::into_io)?;
+        }
+        let j: Journal = self.store.read_ha(HaSnapshot::Node)?;
+        if j.arbiter() != arbiter {
+            return Err(Error::other("HA coordinator binding differs"));
+        }
+        self.store.sync_directory()?;
+        if !self.state.coordinated {
+            let mut next = self.state.clone();
+            next.coordinated = true;
+            self.save(next)?;
+        }
+        Ok(())
+    }
+    pub(super) fn store(&mut self) -> &mut Store {
+        &mut self.store
+    }
+    pub(super) fn staged(&self) -> Option<&Ticket> {
+        self.state.staged.as_ref().map(|s| &s.ticket)
     }
     pub fn base(&self) -> ImageRef {
         self.state.base.id
@@ -180,6 +209,22 @@ impl Replica {
     }
     /// 调用方核实当前登记、两端现场和节点身份后提交。回执只在目录同步后返回。
     pub fn stage(&mut self, t: &Ticket, baseline: &[u8], candidate: &[u8]) -> Result<Receipt> {
+        if t.standby != self.state.node {
+            return Err(Error::other("receipt requires the bound standby"));
+        }
+        self.stage_image(t, baseline, candidate)?;
+        Ok(Receipt {
+            ticket: t.clone(),
+            node: self.state.node.clone(),
+        })
+    }
+    /// 当前主机保存同一份正文，不生成备机回执。
+    pub(super) fn stage_image(
+        &mut self,
+        t: &Ticket,
+        baseline: &[u8],
+        candidate: &[u8],
+    ) -> Result<()> {
         self.ready()?;
         self.state.check_ticket(t)?;
         if t.base != self.state.base.id || baseline != self.state.base.text.as_bytes() {
@@ -203,10 +248,7 @@ impl Replica {
             });
             self.save(next)?;
         }
-        Ok(Receipt {
-            ticket: t.clone(),
-            node: self.state.node.clone(),
-        })
+        Ok(())
     }
     /// 调用者须已核实权威终态并结束引用旧正文的本机恢复。仅匹配的候选可转正或清理。
     pub fn finish(&mut self, r: &Record) -> Result<()> {
